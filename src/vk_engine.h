@@ -103,6 +103,7 @@ public:
 	AllocatedImage _drawImage;
 	AllocatedImage _depthImage;
 	VkExtent2D _drawExtent;
+	float renderScale = 1.f;
 
 	// descriptor
 	DescriptorAllocator globalDescriptorAllocator;
@@ -133,6 +134,8 @@ public:
 
 	std::vector<std::shared_ptr<MeshAsset>> testMeshes;
 
+	bool resize_requested = false;
+
 public:
 	FrameData& get_current_frame() { return _frames[_frameNumber % FRAME_OVERLAP]; }
 	GPUMeshBuffers uploadMesh(std::span<uint32_t> indices, std::span<Vertex> vertices);
@@ -143,7 +146,8 @@ private:
 	void init_sync_structures();
 
 	void create_swapchain(uint32_t width, uint32_t height);
-	void destory_swapchain();
+	void resize_swapchain();
+	void destroy_swapchain();
 
 	void draw_background(VkCommandBuffer cmd);
 
