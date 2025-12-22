@@ -122,14 +122,14 @@ public:
 	std::vector<ComputeEffect> backgroundEffects;
 	int currentBackgroundEffect{0};
 
-	// trianglePipelineLayout
-	VkPipelineLayout _trianglePipelineLayout;
-	VkPipeline _trianglePipeline;
+	// // trianglePipelineLayout
+	// VkPipelineLayout _trianglePipelineLayout;
+	// VkPipeline _trianglePipeline;
 
 	// mesh pipeline
 	VkPipelineLayout _meshPipelineLayout;
 	VkPipeline _meshPipeline;
-	GPUMeshBuffers rectangle;
+	// GPUMeshBuffers rectangle;
 
 	std::vector<std::shared_ptr<MeshAsset>> testMeshes;
 
@@ -155,7 +155,7 @@ private:
 	void init_imgui();
 	void draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView);
 
-	void init_triangle_pipeline();
+	// void init_triangle_pipeline();
 
 	void draw_geometry(VkCommandBuffer cmd);
 
