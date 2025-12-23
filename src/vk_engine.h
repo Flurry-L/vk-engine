@@ -32,6 +32,8 @@ struct FrameData {
 
 	// 单帧对象
 	DeletionQueue _deletionQueue;
+
+	DescriptorAllocatorGrowable _frameDescriptors;
 };
 
 struct ComputePushConstants {
@@ -50,6 +52,15 @@ struct ComputeEffect {
 
 // CPU 端一般设置 2 buffer，不管 GPU 交换链设置的几缓冲。2 张就已经能很好实现乒乓机制利用并行了，更多张可能会引入延迟
 constexpr unsigned int FRAME_OVERLAP = 2;
+
+struct GPUSceneData {
+	glm::mat4 view;
+	glm::mat4 proj;
+	glm::mat4 viewproj;
+	glm::vec4 ambientColor;
+	glm::vec4 sunlightDirection; // w for sun power
+	glm::vec4 sunlightColor;
+};
 
 class VulkanEngine {
 public:
@@ -136,6 +147,19 @@ public:
 
 	bool resize_requested = false;
 
+	GPUSceneData sceneData;
+	VkDescriptorSetLayout _gpuSceneDataDescriptorLayout;
+
+	AllocatedImage _whiteImage;
+	AllocatedImage _blackImage;
+	AllocatedImage _greyImage;
+	AllocatedImage _errorCheckerboardImage;
+
+	VkSampler _defaultSamplerLinear;
+	VkSampler _defaultSamplerNearest;
+
+	VkDescriptorSetLayout _singleImageDescriptorLayout;
+
 public:
 	FrameData& get_current_frame() { return _frames[_frameNumber % FRAME_OVERLAP]; }
 	GPUMeshBuffers uploadMesh(std::span<uint32_t> indices, std::span<Vertex> vertices);
@@ -171,4 +195,8 @@ private:
 	void init_mesh_pipeline();
 
 	void init_default_data();
+
+	AllocatedImage create_image(VkExtent3D size, VkFormat format, VkImageUsageFlags usage, bool mipmapped = false);
+	AllocatedImage create_image(void* data, VkExtent3D size, VkFormat format, VkImageUsageFlags usage, bool mipmapped = false);
+	void destroy_image(const AllocatedImage& image);
 };
