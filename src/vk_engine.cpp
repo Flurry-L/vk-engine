@@ -59,6 +59,12 @@ void VulkanEngine::init()
 
     init_default_data();
 
+    mainCamera.velocity = glm::vec3(0.f);
+    mainCamera.position = glm::vec3(0, 0, 5);
+
+    mainCamera.pitch = 0;
+    mainCamera.yaw = 0;
+
     _isInitialized = true;
 }
 
@@ -66,7 +72,8 @@ void VulkanEngine::init_descriptors() {
     // 创建 descriptor pool，包含 10 sets，每个里面都有一张 image
     std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> sizes = {
     { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 },
-    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 }
+    { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 },
+    { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 }
     };
     globalDescriptorAllocator.init(_device, 10, sizes);
 
@@ -114,6 +121,8 @@ void VulkanEngine::init_descriptors() {
     _mainDeletionQueue.push_function([&]() {
         globalDescriptorAllocator.destroy_pools(_device);
         vkDestroyDescriptorSetLayout(_device, _drawImageDescriptorLayout, nullptr);
+        vkDestroyDescriptorSetLayout(_device, _gpuSceneDataDescriptorLayout, nullptr);
+        vkDestroyDescriptorSetLayout(_device, _singleImageDescriptorLayout, nullptr);
     });
 
     for (int i = 0; i < FRAME_OVERLAP; i++) {
@@ -229,6 +238,7 @@ void VulkanEngine::cleanup()
             destroy_buffer(mesh->meshBuffers.vertexBuffer);
         }
 
+        metalRoughMaterial.clear_resources(_device);
         _mainDeletionQueue.flush();
 
         destroy_swapchain();
@@ -376,7 +386,7 @@ void VulkanEngine::run()
                 const SDL_Keycode key = e.key.keysym.sym;
                 fmt::print("Key: {}\n", SDL_GetKeyName(key));
             }
-
+            mainCamera.processSDLEvent(e);
             ImGui_ImplSDL2_ProcessEvent(&e);
         }
 
@@ -1279,6 +1289,14 @@ void GLTFMetallic_Roughness::build_pipelines(VulkanEngine* engine) {
 	vkDestroyShaderModule(engine->_device, meshVertexShader, nullptr);
 }
 
+void GLTFMetallic_Roughness::clear_resources(VkDevice device) {
+    vkDestroyDescriptorSetLayout(device,materialLayout,nullptr);
+    vkDestroyPipelineLayout(device,transparentPipeline.layout,nullptr);
+
+    vkDestroyPipeline(device, transparentPipeline.pipeline, nullptr);
+    vkDestroyPipeline(device, opaquePipeline.pipeline, nullptr);
+}
+
 MaterialInstance GLTFMetallic_Roughness::write_material(VkDevice device, MaterialPass pass, const MaterialResources& resources, DescriptorAllocatorGrowable& descriptorAllocator) {
     MaterialInstance matData;
     matData.passType = pass;
@@ -1302,18 +1320,26 @@ MaterialInstance GLTFMetallic_Roughness::write_material(VkDevice device, Materia
 }
 
 void VulkanEngine::update_scene() {
+    mainCamera.update();
+    glm::mat4 view = mainCamera.getViewMatrix();
+    glm::mat4 projection = glm::perspective(glm::radians(70.f), (float)_windowExtent.width / (float)_windowExtent.height, 10000.f, 0.1f);
+    projection[1][1] *= -1;
+    sceneData.view = view;
+    sceneData.proj = projection;
+    sceneData.viewproj = projection * view;
+
     mainDrawContext.OpaqueSurfaces.clear();
 
     loadedNodes["Suzanne"]->Draw(glm::mat4{1.f}, mainDrawContext);
 
-    sceneData.view = glm::translate(glm::vec3{ 0,0,-5 });
+    // sceneData.view = glm::translate(glm::vec3{ 0,0,-5 });
     // camera projection
-    sceneData.proj = glm::perspective(glm::radians(70.f), (float)_windowExtent.width / (float)_windowExtent.height, 10000.f, 0.1f);
+    // sceneData.proj = glm::perspective(glm::radians(70.f), (float)_windowExtent.width / (float)_windowExtent.height, 10000.f, 0.1f);
 
     // invert the Y direction on projection matrix so that we are more similar
     // to opengl and gltf axis
-    sceneData.proj[1][1] *= -1;
-    sceneData.viewproj = sceneData.proj * sceneData.view;
+    // sceneData.proj[1][1] *= -1;
+    // sceneData.viewproj = sceneData.proj * sceneData.view;
 
     //some default lighting parameters
     sceneData.ambientColor = glm::vec4(.1f);

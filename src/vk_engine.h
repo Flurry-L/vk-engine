@@ -6,6 +6,7 @@
 #include <vk_types.h>
 #include <vk_descriptors.h>
 #include <vk_loader.h>
+#include <camera.h>
 
 // 创建新的 vulkan 对象时，只需要加入队列中
 struct DeletionQueue {
@@ -118,7 +119,7 @@ struct DrawContext {
 
 class VulkanEngine {
 public:
-
+	Camera mainCamera;
 	bool _isInitialized{ false };
 	int _frameNumber {0};
 	bool stop_rendering{ false };
