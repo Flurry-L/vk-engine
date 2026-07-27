@@ -2,8 +2,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
+#include <filesystem>
 #include <iostream>
-#include <vk_loader.h>
 
 #include "vk_engine.h"
 #include "vk_initializers.h"
@@ -14,11 +14,20 @@
 #include <fastgltf/parser.hpp>
 #include <fastgltf/tools.hpp>
 
-std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& asset, fastgltf::Image& image)
+std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& asset,
+                                         fastgltf::Image& image, VkFormat format)
 {
     AllocatedImage newImage {};
 
     int width, height, nrChannels;
+    auto upload = [&](unsigned char* pixels) {
+        if (!pixels) return;
+        VkExtent3D imageSize{
+            static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1
+        };
+        newImage = engine->create_image(pixels, imageSize, format, VK_IMAGE_USAGE_SAMPLED_BIT, true);
+        stbi_image_free(pixels);
+    };
 
     std::visit(
         fastgltf::visitor {
@@ -31,30 +40,12 @@ std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& 
                 const std::string path(filePath.uri.path().begin(),
                     filePath.uri.path().end()); // Thanks C++.
                 unsigned char* data = stbi_load(path.c_str(), &width, &height, &nrChannels, 4);
-                if (data) {
-                    VkExtent3D imagesize;
-                    imagesize.width = width;
-                    imagesize.height = height;
-                    imagesize.depth = 1;
-
-                    newImage = engine->create_image(data, imagesize, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT,false);
-
-                    stbi_image_free(data);
-                }
+                upload(data);
             },
             [&](fastgltf::sources::Vector& vector) {
                 unsigned char* data = stbi_load_from_memory(vector.bytes.data(), static_cast<int>(vector.bytes.size()),
                     &width, &height, &nrChannels, 4);
-                if (data) {
-                    VkExtent3D imagesize;
-                    imagesize.width = width;
-                    imagesize.height = height;
-                    imagesize.depth = 1;
-
-                    newImage = engine->create_image(data, imagesize, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT,false);
-
-                    stbi_image_free(data);
-                }
+                upload(data);
             },
             [&](fastgltf::sources::BufferView& view) {
                 auto& bufferView = asset.bufferViews[view.bufferViewIndex];
@@ -68,17 +59,7 @@ std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& 
                                    unsigned char* data = stbi_load_from_memory(vector.bytes.data() + bufferView.byteOffset,
                                        static_cast<int>(bufferView.byteLength),
                                        &width, &height, &nrChannels, 4);
-                                   if (data) {
-                                       VkExtent3D imagesize;
-                                       imagesize.width = width;
-                                       imagesize.height = height;
-                                       imagesize.depth = 1;
-
-                                       newImage = engine->create_image(data, imagesize, VK_FORMAT_R8G8B8A8_UNORM,
-                                           VK_IMAGE_USAGE_SAMPLED_BIT,false);
-
-                                       stbi_image_free(data);
-                                   }
+                                   upload(data);
                                } },
                     buffer.data);
             },
@@ -92,125 +73,6 @@ std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& 
     } else {
         return newImage;
     }
-}
-
-std::optional<std::vector<std::shared_ptr<MeshAsset>>> loadGltfMeshes(VulkanEngine* engine, std::filesystem::path filePath) {
-    std::cout << "Loading GLTF: " << filePath << std::endl;
-
-    fastgltf::GltfDataBuffer data;
-    data.loadFromFile(filePath);
-
-    constexpr auto gltfOptions = fastgltf::Options::LoadGLBBuffers
-        | fastgltf::Options::LoadExternalBuffers;
-
-    fastgltf::Asset gltf;
-    fastgltf::Parser parser {};
-
-    auto load = parser.loadBinaryGLTF(&data, filePath.parent_path(), gltfOptions);
-    if (load) {
-        gltf = std::move(load.get());
-    } else {
-        fmt::print("Failed to load glTF: {} \n", fastgltf::to_underlying(load.error()));
-        return {};
-    }
-
-    std::vector<std::shared_ptr<MeshAsset>> meshes;
-
-    // use the same vectors for all meshes so that the memory doesnt reallocate as
-    // often
-    std::vector<uint32_t> indices;
-    std::vector<Vertex> vertices;
-    for (fastgltf::Mesh& mesh : gltf.meshes) {
-        MeshAsset newmesh;
-
-        newmesh.name = mesh.name;
-
-        // clear the mesh arrays each mesh, we dont want to merge them by error
-        indices.clear();
-        vertices.clear();
-
-        for (auto&& p : mesh.primitives) {
-            GeoSurface newSurface;
-            newSurface.startIndex = (uint32_t)indices.size();
-            newSurface.count = (uint32_t)gltf.accessors[p.indicesAccessor.value()].count;
-
-            size_t initial_vtx = vertices.size();
-
-            // load indexes
-            {
-                fastgltf::Accessor& indexaccessor = gltf.accessors[p.indicesAccessor.value()];
-                indices.reserve(indices.size() + indexaccessor.count);
-
-                fastgltf::iterateAccessor<std::uint32_t>(gltf, indexaccessor,
-                    [&](std::uint32_t idx) {
-                        indices.push_back(idx + initial_vtx);
-                    });
-            }
-
-            // load vertex positions
-            {
-                fastgltf::Accessor& posAccessor = gltf.accessors[p.findAttribute("POSITION")->second];
-                vertices.resize(vertices.size() + posAccessor.count);
-
-                fastgltf::iterateAccessorWithIndex<glm::vec3>(gltf, posAccessor,
-                    [&](glm::vec3 v, size_t index) {
-                        Vertex newvtx;
-                        newvtx.position = v;
-                        newvtx.normal = { 1, 0, 0 };
-                        newvtx.color = glm::vec4 { 1.f };
-                        newvtx.uv_x = 0;
-                        newvtx.uv_y = 0;
-                        vertices[initial_vtx + index] = newvtx;
-                    });
-            }
-
-            // load vertex normals
-            auto normals = p.findAttribute("NORMAL");
-            if (normals != p.attributes.end()) {
-
-                fastgltf::iterateAccessorWithIndex<glm::vec3>(gltf, gltf.accessors[(*normals).second],
-                    [&](glm::vec3 v, size_t index) {
-                        vertices[initial_vtx + index].normal = v;
-                    });
-            }
-
-            // load UVs
-            auto uv = p.findAttribute("TEXCOORD_0");
-            if (uv != p.attributes.end()) {
-
-                fastgltf::iterateAccessorWithIndex<glm::vec2>(gltf, gltf.accessors[(*uv).second],
-                    [&](glm::vec2 v, size_t index) {
-                        vertices[initial_vtx + index].uv_x = v.x;
-                        vertices[initial_vtx + index].uv_y = v.y;
-                    });
-            }
-
-            // load vertex colors
-            auto colors = p.findAttribute("COLOR_0");
-            if (colors != p.attributes.end()) {
-
-                fastgltf::iterateAccessorWithIndex<glm::vec4>(gltf, gltf.accessors[(*colors).second],
-                    [&](glm::vec4 v, size_t index) {
-                        vertices[initial_vtx + index].color = v;
-                    });
-            }
-            newmesh.surfaces.push_back(newSurface);
-        }
-
-        // display the vertex normals
-        constexpr bool OverrideColors = false;
-        if (OverrideColors) {
-            for (Vertex& vtx : vertices) {
-                vtx.color = glm::vec4(vtx.normal, 1.f);
-            }
-        }
-        newmesh.meshBuffers = engine->uploadMesh(indices, vertices);
-
-        meshes.emplace_back(std::make_shared<MeshAsset>(std::move(newmesh)));
-    }
-
-    return meshes;
-
 }
 
 VkFilter extract_filter(fastgltf::Filter filter)
@@ -249,14 +111,9 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 {
     fmt::print("Loading GLTF: {}", filePath);
 
-    std::shared_ptr<LoadedGLTF> scene = std::make_shared<LoadedGLTF>();
-    scene->creator = engine;
-    LoadedGLTF& file = *scene.get();
-
     fastgltf::Parser parser {};
 
     constexpr auto gltfOptions = fastgltf::Options::DontRequireValidAssetMember | fastgltf::Options::AllowDouble | fastgltf::Options::LoadGLBBuffers | fastgltf::Options::LoadExternalBuffers;
-    // fastgltf::Options::LoadExternalImages;
 
     fastgltf::GltfDataBuffer data;
     data.loadFromFile(filePath);
@@ -287,12 +144,16 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
         return {};
     }
 
+    std::shared_ptr<LoadedGLTF> scene = std::make_shared<LoadedGLTF>();
+    scene->creator = engine;
+    LoadedGLTF& file = *scene;
+
     // we can estimate the descriptors we will need accurately
-    std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> sizes = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 },
+    std::vector<DescriptorAllocatorGrowable::PoolSizeRatio> sizes = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 } };
 
-    file.descriptorPool.init(engine->_device, gltf.materials.size(), sizes);
+    file.descriptorPool.init(engine->_device, static_cast<uint32_t>(gltf.materials.size()), sizes);
 
     // load samplers
     for (fastgltf::Sampler& sampler : gltf.samplers) {
@@ -313,22 +174,36 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
     }
 
     // temporal arrays for all the objects to use while creating the GLTF data
-    std::vector<std::shared_ptr<MeshAsset>> meshes;
+    std::vector<std::shared_ptr<MeshAsset>>& meshes = file.meshes;
     std::vector<std::shared_ptr<Node>> nodes;
-    std::vector<AllocatedImage> images;
+    std::vector<AllocatedImage>& images = file.images;
     std::vector<std::shared_ptr<GLTFMaterial>> materials;
 
     // load all textures
-    // 先用 error check 占位
-    // for (fastgltf::Image& image : gltf.images) {
-    //     images.push_back(engine->_errorCheckerboardImage);
-    // }
-    for (fastgltf::Image& image : gltf.images) {
-        std::optional<AllocatedImage> img = load_image(engine, gltf, image);
+    std::vector<bool> srgbImages(gltf.images.size(), false);
+    auto markSrgbTexture = [&](size_t textureIndex) {
+        const fastgltf::Texture& texture = gltf.textures[textureIndex];
+        if (texture.imageIndex.has_value()) {
+            srgbImages[*texture.imageIndex] = true;
+        }
+    };
+    for (const fastgltf::Material& material : gltf.materials) {
+        if (material.pbrData.baseColorTexture.has_value()) {
+            markSrgbTexture(material.pbrData.baseColorTexture->textureIndex);
+        }
+        if (material.emissiveTexture.has_value()) {
+            markSrgbTexture(material.emissiveTexture->textureIndex);
+        }
+    }
+
+    for (size_t imageIndex = 0; imageIndex < gltf.images.size(); ++imageIndex) {
+        fastgltf::Image& image = gltf.images[imageIndex];
+        VkFormat format = srgbImages[imageIndex]
+            ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+        std::optional<AllocatedImage> img = load_image(engine, gltf, image, format);
 
         if (img.has_value()) {
             images.push_back(*img);
-            file.images[image.name.c_str()] = *img;
         }
         else {
             // we failed to load, so lets give the slot a default white texture to not
@@ -347,9 +222,8 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
     for (fastgltf::Material& mat : gltf.materials) {
         std::shared_ptr<GLTFMaterial> newMat = std::make_shared<GLTFMaterial>();
         materials.push_back(newMat);
-        file.materials[mat.name.c_str()] = newMat;
 
-        GLTFMetallic_Roughness::MaterialConstants constants;
+        GLTFMetallic_Roughness::MaterialConstants constants{};
         constants.colorFactors.x = mat.pbrData.baseColorFactor[0];
         constants.colorFactors.y = mat.pbrData.baseColorFactor[1];
         constants.colorFactors.z = mat.pbrData.baseColorFactor[2];
@@ -357,6 +231,13 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 
         constants.metal_rough_factors.x = mat.pbrData.metallicFactor;
         constants.metal_rough_factors.y = mat.pbrData.roughnessFactor;
+        constants.emissiveFactors = glm::vec4(
+            mat.emissiveFactor[0], mat.emissiveFactor[1], mat.emissiveFactor[2], 1.f);
+        float alphaMode = 0.f;
+        if (mat.alphaMode == fastgltf::AlphaMode::Mask) alphaMode = 1.f;
+        if (mat.alphaMode == fastgltf::AlphaMode::Blend) alphaMode = 2.f;
+        constants.materialSettings = glm::vec4(
+            static_cast<float>(mat.alphaCutoff), alphaMode, 0.f, 0.f);
         // write material parameters to buffer
         sceneMaterialConstants[data_index] = constants;
 
@@ -371,17 +252,39 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
         materialResources.colorSampler = engine->_defaultSamplerLinear;
         materialResources.metalRoughImage = engine->_whiteImage;
         materialResources.metalRoughSampler = engine->_defaultSamplerLinear;
+        materialResources.normalImage = engine->_flatNormalImage;
+        materialResources.normalSampler = engine->_defaultSamplerLinear;
+        materialResources.emissiveImage = engine->_whiteImage;
+        materialResources.emissiveSampler = engine->_defaultSamplerLinear;
 
         // set the uniform buffer for the material data
         materialResources.dataBuffer = file.materialDataBuffer.buffer;
         materialResources.dataBufferOffset = data_index * sizeof(GLTFMetallic_Roughness::MaterialConstants);
-        // grab textures from gltf file
-        if (mat.pbrData.baseColorTexture.has_value()) {
-            size_t img = gltf.textures[mat.pbrData.baseColorTexture.value().textureIndex].imageIndex.value();
-            size_t sampler = gltf.textures[mat.pbrData.baseColorTexture.value().textureIndex].samplerIndex.value();
+        auto assignTexture = [&](size_t textureIndex, AllocatedImage& targetImage, VkSampler& targetSampler) {
+            const fastgltf::Texture& texture = gltf.textures[textureIndex];
+            if (texture.imageIndex.has_value()) {
+                targetImage = images[*texture.imageIndex];
+            }
+            if (texture.samplerIndex.has_value()) {
+                targetSampler = file.samplers[*texture.samplerIndex];
+            }
+        };
 
-            materialResources.colorImage = images[img];
-            materialResources.colorSampler = file.samplers[sampler];
+        if (mat.pbrData.baseColorTexture.has_value()) {
+            assignTexture(mat.pbrData.baseColorTexture->textureIndex,
+                materialResources.colorImage, materialResources.colorSampler);
+        }
+        if (mat.pbrData.metallicRoughnessTexture.has_value()) {
+            assignTexture(mat.pbrData.metallicRoughnessTexture->textureIndex,
+                materialResources.metalRoughImage, materialResources.metalRoughSampler);
+        }
+        if (mat.normalTexture.has_value()) {
+            assignTexture(mat.normalTexture->textureIndex,
+                materialResources.normalImage, materialResources.normalSampler);
+        }
+        if (mat.emissiveTexture.has_value()) {
+            assignTexture(mat.emissiveTexture->textureIndex,
+                materialResources.emissiveImage, materialResources.emissiveSampler);
         }
         // build material
         newMat->data = engine->metalRoughMaterial.write_material(engine->_device, passType, materialResources, file.descriptorPool);
@@ -389,27 +292,20 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
         data_index++;
     }
 
-    // use the same vectors for all meshes so that the memory doesnt reallocate as
-    // often
-    std::vector<uint32_t> indices;
-    std::vector<Vertex> vertices;
-
     for (fastgltf::Mesh& mesh : gltf.meshes) {
         std::shared_ptr<MeshAsset> newmesh = std::make_shared<MeshAsset>();
         meshes.push_back(newmesh);
-        file.meshes[mesh.name.c_str()] = newmesh;
         newmesh->name = mesh.name;
 
-        // clear the mesh arrays each mesh, we dont want to merge them by error
-        indices.clear();
-        vertices.clear();
+        std::vector<uint32_t> indices;
+        std::vector<Vertex> vertices;
 
         for (auto&& p : mesh.primitives) {
-            GeoSurface newSurface;
-            newSurface.startIndex = (uint32_t)indices.size();
-            newSurface.count = (uint32_t)gltf.accessors[p.indicesAccessor.value()].count;
-
-            size_t initial_vtx = vertices.size();
+            GeoSurface surface;
+            surface.startIndex = static_cast<uint32_t>(indices.size());
+            surface.count = static_cast<uint32_t>(gltf.accessors[p.indicesAccessor.value()].count);
+            surface.material = p.materialIndex.has_value() ? materials[*p.materialIndex] : materials[0];
+            size_t firstVertex = vertices.size();
 
             // load indexes
             {
@@ -418,7 +314,7 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 
                 fastgltf::iterateAccessor<std::uint32_t>(gltf, indexaccessor,
                     [&](std::uint32_t idx) {
-                        indices.push_back(idx + initial_vtx);
+                        indices.push_back(static_cast<uint32_t>(firstVertex) + idx);
                     });
             }
 
@@ -429,13 +325,11 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 
                 fastgltf::iterateAccessorWithIndex<glm::vec3>(gltf, posAccessor,
                     [&](glm::vec3 v, size_t index) {
-                        Vertex newvtx;
+                        Vertex newvtx{};
                         newvtx.position = v;
                         newvtx.normal = { 1, 0, 0 };
                         newvtx.color = glm::vec4 { 1.f };
-                        newvtx.uv_x = 0;
-                        newvtx.uv_y = 0;
-                        vertices[initial_vtx + index] = newvtx;
+                        vertices[firstVertex + index] = newvtx;
                     });
             }
 
@@ -445,7 +339,7 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 
                 fastgltf::iterateAccessorWithIndex<glm::vec3>(gltf, gltf.accessors[(*normals).second],
                     [&](glm::vec3 v, size_t index) {
-                        vertices[initial_vtx + index].normal = v;
+                        vertices[firstVertex + index].normal = v;
                     });
             }
 
@@ -455,8 +349,8 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 
                 fastgltf::iterateAccessorWithIndex<glm::vec2>(gltf, gltf.accessors[(*uv).second],
                     [&](glm::vec2 v, size_t index) {
-                        vertices[initial_vtx + index].uv_x = v.x;
-                        vertices[initial_vtx + index].uv_y = v.y;
+                        vertices[firstVertex + index].uv_x = v.x;
+                        vertices[firstVertex + index].uv_y = v.y;
                     });
             }
 
@@ -466,17 +360,10 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
 
                 fastgltf::iterateAccessorWithIndex<glm::vec4>(gltf, gltf.accessors[(*colors).second],
                     [&](glm::vec4 v, size_t index) {
-                        vertices[initial_vtx + index].color = v;
+                        vertices[firstVertex + index].color = v;
                     });
             }
-
-            if (p.materialIndex.has_value()) {
-                newSurface.material = materials[p.materialIndex.value()];
-            } else {
-                newSurface.material = materials[0];
-            }
-
-            newmesh->surfaces.push_back(newSurface);
+            newmesh->surfaces.push_back(surface);
         }
 
         newmesh->meshBuffers = engine->uploadMesh(indices, vertices);
@@ -495,7 +382,6 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
         }
 
         nodes.push_back(newNode);
-        file.nodes[node.name.c_str()];
 
         std::visit(fastgltf::visitor { [&](fastgltf::Node::TransformMatrix matrix) {
                                           memcpy(&newNode->localTransform, matrix.data(), sizeof(matrix));
@@ -551,19 +437,17 @@ void LoadedGLTF::clearAll()
     descriptorPool.destroy_pools(dv);
     creator->destroy_buffer(materialDataBuffer);
 
-    for (auto& [k, v] : meshes) {
-
-        creator->destroy_buffer(v->meshBuffers.indexBuffer);
-        creator->destroy_buffer(v->meshBuffers.vertexBuffer);
+    for (const auto& mesh : meshes) {
+        creator->destroy_buffer(mesh->meshBuffers.indexBuffer);
+        creator->destroy_buffer(mesh->meshBuffers.vertexBuffer);
     }
 
-    for (auto& [k, v] : images) {
-
-        if (v.image == creator->_errorCheckerboardImage.image) {
+    for (const AllocatedImage& image : images) {
+        if (image.image == creator->_errorCheckerboardImage.image) {
             //dont destroy the default images
             continue;
         }
-        creator->destroy_image(v);
+        creator->destroy_image(image);
     }
 
     for (auto& sampler : samplers) {

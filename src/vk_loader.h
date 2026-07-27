@@ -1,7 +1,5 @@
 ﻿#pragma once
 #include <vk_types.h>
-#include <unordered_map>
-#include <filesystem>
 #include <vk_descriptors.h>
 
 struct GLTFMaterial {
@@ -23,15 +21,11 @@ struct MeshAsset {
 //forward declaration
 class VulkanEngine;
 
-std::optional<std::vector<std::shared_ptr<MeshAsset>>> loadGltfMeshes(VulkanEngine* engine, std::filesystem::path filePath);
-
 struct LoadedGLTF : public IRenderable {
 
     // storage for all the data on a given glTF file
-    std::unordered_map<std::string, std::shared_ptr<MeshAsset>> meshes;
-    std::unordered_map<std::string, std::shared_ptr<Node>> nodes;
-    std::unordered_map<std::string, AllocatedImage> images;
-    std::unordered_map<std::string, std::shared_ptr<GLTFMaterial>> materials;
+    std::vector<std::shared_ptr<MeshAsset>> meshes;
+    std::vector<AllocatedImage> images;
 
     // nodes that dont have a parent, for iterating through the file in tree order
     std::vector<std::shared_ptr<Node>> topNodes;

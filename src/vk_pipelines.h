@@ -16,6 +16,7 @@ public:
     VkPipelineDepthStencilStateCreateInfo _depthStencil;
     VkPipelineRenderingCreateInfo _renderInfo;
     VkFormat _colorAttachmentFormat;
+    bool _colorAttachmentEnabled{ true };
 
     PipelineBuilder() {
         clear();
@@ -25,6 +26,7 @@ public:
     VkPipeline build_pipeline(VkDevice device);
 
     void set_shaders(VkShaderModule vertexShader, VkShaderModule fragmentShader);
+    void set_vertex_shader(VkShaderModule vertexShader);
 
     void set_input_topology(VkPrimitiveTopology topology);
 
@@ -37,6 +39,7 @@ public:
     void disable_blending();
 
     void set_color_attachment_format(VkFormat format);
+    void disable_color_attachment();
 
     void set_depth_format(VkFormat format);
 

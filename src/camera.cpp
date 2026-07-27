@@ -2,31 +2,53 @@
 #include <glm/gtx/transform.hpp>
 #include <glm/gtx/quaternion.hpp>
 
-void Camera::update()
+void Camera::update(float deltaTime)
 {
-    velocity.z = 0.f;
-    velocity.x = 0.f;
+    velocity = glm::vec3(0.f);
     if (_inputState.forward) velocity.z -= 1.0f;
     if (_inputState.backward) velocity.z += 1.0f;
     if (_inputState.left) velocity.x -= 1.0f;
     if (_inputState.right) velocity.x += 1.0f;
+
+    if (glm::dot(velocity, velocity) > 0.f) {
+        velocity = glm::normalize(velocity);
+    }
+
     glm::mat4 cameraRotation = getRotationMatrix();
-    position += glm::vec3(cameraRotation * glm::vec4(velocity * 0.5f, 0.f));
+    float frameTime = glm::clamp(deltaTime, 0.f, 0.05f);
+    position += glm::vec3(cameraRotation * glm::vec4(velocity * moveSpeed * frameTime, 0.f));
 }
 
-void Camera::processSDLEvent(SDL_Event& e)
+void Camera::processSDLEvent(SDL_Event& e, bool uiWantsMouse, bool uiWantsKeyboard)
 {
     if (e.type == SDL_KEYDOWN || e.type == SDL_KEYUP) {
         bool bPressed = (e.type == SDL_KEYDOWN);
-        if (e.key.keysym.sym == SDLK_w) { _inputState.forward = bPressed; }
-        if (e.key.keysym.sym == SDLK_s) { _inputState.backward = bPressed; }
-        if (e.key.keysym.sym == SDLK_a) { _inputState.left = bPressed; }
-        if (e.key.keysym.sym == SDLK_d) { _inputState.right = bPressed; }
+        if (!bPressed || !uiWantsKeyboard) {
+            if (e.key.keysym.sym == SDLK_w) { _inputState.forward = bPressed; }
+            if (e.key.keysym.sym == SDLK_s) { _inputState.backward = bPressed; }
+            if (e.key.keysym.sym == SDLK_a) { _inputState.left = bPressed; }
+            if (e.key.keysym.sym == SDLK_d) { _inputState.right = bPressed; }
+        }
     }
 
-    if (e.type == SDL_MOUSEMOTION) {
+    if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_RIGHT && !uiWantsMouse) {
+        _lookActive = true;
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+    if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_RIGHT) {
+        _lookActive = false;
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+    }
+    if (e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+        _lookActive = false;
+        _inputState = {};
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+    }
+
+    if (e.type == SDL_MOUSEMOTION && _lookActive) {
         yaw += (float)e.motion.xrel / 200.f;
         pitch -= (float)e.motion.yrel / 200.f;
+        pitch = glm::clamp(pitch, -1.553343f, 1.553343f);
     }
 }
 

@@ -23,6 +23,11 @@
 #include "imgui_impl_vulkan.h"
 
 #include <glm/gtx/transform.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/constants.hpp>
+#include <glm/gtc/packing.hpp>
+
+#include "stb_image.h"
 
 VulkanEngine* loadedEngine = nullptr;
 constexpr bool bUseValidationLayers = true;
@@ -60,17 +65,17 @@ void VulkanEngine::init()
     init_default_data();
 
     mainCamera.velocity = glm::vec3(0.f);
-    mainCamera.position = glm::vec3(30.f, -00.f, -085.f);
+    mainCamera.position = glm::vec3(2.5f, 2.5f, 0.f);
 
     mainCamera.pitch = 0;
-    mainCamera.yaw = 0;
+    mainCamera.yaw = -1.5707963f;
 
-    std::string structurePath = { "..\\..\\assets\\structure.glb" };
-    auto structureFile = loadGltf(this, structurePath);
+    std::string scenePath = { "..\\..\\assets\\sponza.glb" };
+    auto sceneFile = loadGltf(this, scenePath);
 
-    assert(structureFile.has_value());
+    assert(sceneFile.has_value());
 
-    loadedScenes["structure"] = *structureFile;
+    loadedScenes["sponza"] = *sceneFile;
 
     _isInitialized = true;
 }
@@ -84,52 +89,54 @@ void VulkanEngine::init_descriptors() {
     };
     globalDescriptorAllocator.init(_device, 10, sizes);
 
-    // 描述符布局 _drawImageDescriptorLayout，在 binding 0 有一个绑定
-    {
-        DescriptorLayoutBuilder builder;
-        builder.add_binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        _drawImageDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_COMPUTE_BIT);
-    }
-
     {
         DescriptorLayoutBuilder builder;
         builder.add_binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        builder.add_binding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         _gpuSceneDataDescriptorLayout = builder.build(_device, static_cast<VkShaderStageFlagBits>(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT));
     }
 
     {
         DescriptorLayoutBuilder builder;
-        builder.add_binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        _singleImageDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_FRAGMENT_BIT);
+        builder.add_binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        _shadowSceneDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_VERTEX_BIT);
     }
 
-    _drawImageDescriptors = globalDescriptorAllocator.allocate(_device, _drawImageDescriptorLayout);
+    {
+        DescriptorLayoutBuilder builder;
+        builder.add_binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        builder.add_binding(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        _taaDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_COMPUTE_BIT);
+    }
 
-    // VkDescriptorImageInfo imgInfo{};
-    // imgInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    // imgInfo.imageView = _drawImage.imageView;
-    //
-    // VkWriteDescriptorSet drawImageWrite = {};
-    // drawImageWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    // drawImageWrite.pNext = nullptr;
-    // drawImageWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    // drawImageWrite.descriptorCount = 1;
-    // drawImageWrite.pImageInfo = &imgInfo;
-    // drawImageWrite.dstBinding = 0;
-    // drawImageWrite.dstSet = _drawImageDescriptors;
-    //
-    // // 绑定实际资源
-    // vkUpdateDescriptorSets(_device, 1, &drawImageWrite, 0, nullptr);
+    {
+        DescriptorLayoutBuilder builder;
+        builder.add_binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        builder.add_binding(2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        _toneMapDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_COMPUTE_BIT);
+    }
 
-    DescriptorWriter writer;
-    writer.write_image(0, _drawImage.imageView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-    writer.update_set(_device, _drawImageDescriptors);
+    {
+        DescriptorLayoutBuilder builder;
+        builder.add_binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        builder.add_binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        _iblDescriptorLayout = builder.build(_device, VK_SHADER_STAGE_COMPUTE_BIT);
+    }
 
     _mainDeletionQueue.push_function([&]() {
         globalDescriptorAllocator.destroy_pools(_device);
-        vkDestroyDescriptorSetLayout(_device, _drawImageDescriptorLayout, nullptr);
         vkDestroyDescriptorSetLayout(_device, _gpuSceneDataDescriptorLayout, nullptr);
-        vkDestroyDescriptorSetLayout(_device, _singleImageDescriptorLayout, nullptr);
+        vkDestroyDescriptorSetLayout(_device, _shadowSceneDescriptorLayout, nullptr);
+        vkDestroyDescriptorSetLayout(_device, _taaDescriptorLayout, nullptr);
+        vkDestroyDescriptorSetLayout(_device, _toneMapDescriptorLayout, nullptr);
+        vkDestroyDescriptorSetLayout(_device, _iblDescriptorLayout, nullptr);
     });
 
     for (int i = 0; i < FRAME_OVERLAP; i++) {
@@ -138,7 +145,7 @@ void VulkanEngine::init_descriptors() {
             { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 },
             { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 },
             { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 12 },
         };
 
         _frames[i]._frameDescriptors = DescriptorAllocatorGrowable{};
@@ -151,79 +158,131 @@ void VulkanEngine::init_descriptors() {
 }
 
 void VulkanEngine::init_pipelines() {
-    init_backgroud_pipelines();
-    // init_triangle_pipeline();
-    // init_mesh_pipeline();
     metalRoughMaterial.build_pipelines(this);
+    init_shadow_pipeline();
+    init_post_process_pipelines();
+    init_ibl_pipelines();
 }
 
-void VulkanEngine::init_backgroud_pipelines() {
-    // create pipeline layout(using descLayout, push constant, etc.)
-    VkPipelineLayoutCreateInfo computeLayout{};
-    computeLayout.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    computeLayout.setLayoutCount = 1;
-    computeLayout.pNext = nullptr;
-    computeLayout.pSetLayouts = &_drawImageDescriptorLayout;
+void VulkanEngine::init_shadow_pipeline() {
+    VkPipelineLayoutCreateInfo layoutInfo = vkinit::pipeline_layout_create_info();
+    VkDescriptorSetLayout descriptorLayouts[] = {
+        _shadowSceneDescriptorLayout, metalRoughMaterial.materialLayout
+    };
+    layoutInfo.setLayoutCount = 2;
+    layoutInfo.pSetLayouts = descriptorLayouts;
 
-    VkPushConstantRange pushConstant{};
-    pushConstant.offset = 0;
-    pushConstant.size = sizeof(ComputePushConstants);
-    pushConstant.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkPushConstantRange pushRange{};
+    pushRange.offset = 0;
+    pushRange.size = sizeof(GPUDrawPushConstants);
+    pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &pushRange;
+    VK_CHECK(vkCreatePipelineLayout(_device, &layoutInfo, nullptr, &_shadowPipelineLayout));
 
-    computeLayout.pPushConstantRanges = &pushConstant;
-    computeLayout.pushConstantRangeCount = 1;
-
-    VK_CHECK(vkCreatePipelineLayout(_device, &computeLayout, nullptr, &_gradientPipelineLayout));
-
-    VkShaderModule gradientShader;
-    if (!vkutil::load_shader_module("../../shaders/gradient_color.comp.spv", _device, &gradientShader)) {
-        fmt::print("Error when building the compute shader \n");
+    VkShaderModule shadowShader;
+    if (!vkutil::load_shader_module("../../shaders/shadow.vert.spv", _device, &shadowShader)) {
+        fmt::println("Unable to load the shadow shader");
+        abort();
     }
 
-    VkShaderModule skyShader;
-    if (!vkutil::load_shader_module("../../shaders/sky.comp.spv", _device, &skyShader)) {
-        fmt::print("Error when building the compute shader \n");
+    VkShaderModule shadowFragmentShader;
+    if (!vkutil::load_shader_module("../../shaders/shadow.frag.spv", _device, &shadowFragmentShader)) {
+        fmt::println("Unable to load the shadow fragment shader");
+        abort();
     }
 
-    VkPipelineShaderStageCreateInfo stageInfo{};
-    stageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stageInfo.module = gradientShader;
-    stageInfo.pName = "main";
-    stageInfo.pNext = nullptr;
+    PipelineBuilder builder;
+    builder.set_shaders(shadowShader, shadowFragmentShader);
+    builder.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    builder.set_polygon_mode(VK_POLYGON_MODE_FILL);
+    builder.set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
+    builder.set_multisampling_none();
+    builder.disable_color_attachment();
+    builder.enable_depthtest(true, VK_COMPARE_OP_GREATER_OR_EQUAL);
+    builder.set_depth_format(_shadowDepthImage.imageFormat);
+    builder._pipelineLayout = _shadowPipelineLayout;
+    _shadowPipeline = builder.build_pipeline(_device);
+    vkDestroyShaderModule(_device, shadowShader, nullptr);
+    vkDestroyShaderModule(_device, shadowFragmentShader, nullptr);
 
-    VkComputePipelineCreateInfo computePipelineCreateInfo{};
-    computePipelineCreateInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    computePipelineCreateInfo.layout = _gradientPipelineLayout;
-    computePipelineCreateInfo.stage = stageInfo;
-    computePipelineCreateInfo.pNext = nullptr;
-
-    ComputeEffect gradient;
-    gradient.layout = _gradientPipelineLayout;
-    gradient.name = "gradient";
-    gradient.data = {};
-    //default colors
-    gradient.data.data1 = glm::vec4(1, 0, 0, 1);
-    gradient.data.data2 = glm::vec4(0, 0, 1, 1);
-
-    VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCreateInfo, nullptr, &gradient.pipeline));
-
-    computePipelineCreateInfo.stage.module = skyShader;
-    ComputeEffect sky;
-    sky.layout = _gradientPipelineLayout;
-    sky.name = "sky";
-    sky.data = {};
-    sky.data.data1 = glm::vec4(0.1, 0.2, 0.4 ,0.97);
-    VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &computePipelineCreateInfo, nullptr, &sky.pipeline));
-
-    backgroundEffects.push_back(gradient);
-    backgroundEffects.push_back(sky);
-    vkDestroyShaderModule(_device, gradientShader, nullptr);
-    vkDestroyShaderModule(_device, skyShader, nullptr);
     _mainDeletionQueue.push_function([=]() {
-        vkDestroyPipelineLayout(_device, _gradientPipelineLayout, nullptr);
-        vkDestroyPipeline(_device, sky.pipeline, nullptr);
-        vkDestroyPipeline(_device, gradient.pipeline, nullptr);
+        vkDestroyPipeline(_device, _shadowPipeline, nullptr);
+        vkDestroyPipelineLayout(_device, _shadowPipelineLayout, nullptr);
+    });
+}
+
+void VulkanEngine::init_post_process_pipelines() {
+    auto createLayout = [&](VkDescriptorSetLayout descriptorLayout, VkPipelineLayout& pipelineLayout) {
+        VkPipelineLayoutCreateInfo layoutInfo = vkinit::pipeline_layout_create_info();
+        layoutInfo.setLayoutCount = 1;
+        layoutInfo.pSetLayouts = &descriptorLayout;
+        VK_CHECK(vkCreatePipelineLayout(_device, &layoutInfo, nullptr, &pipelineLayout));
+    };
+    createLayout(_taaDescriptorLayout, _taaPipelineLayout);
+    createLayout(_toneMapDescriptorLayout, _toneMapPipelineLayout);
+
+    auto createPipeline = [&](const char* shaderPath, VkPipelineLayout layout, VkPipeline& pipeline) {
+        VkShaderModule shaderModule;
+        if (!vkutil::load_shader_module(shaderPath, _device, &shaderModule)) {
+            fmt::println("Unable to load post-process shader: {}", shaderPath);
+            abort();
+        }
+
+        VkComputePipelineCreateInfo pipelineInfo{ .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        pipelineInfo.layout = layout;
+        pipelineInfo.stage = vkinit::pipeline_shader_stage_create_info(VK_SHADER_STAGE_COMPUTE_BIT, shaderModule);
+        VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline));
+        vkDestroyShaderModule(_device, shaderModule, nullptr);
+    };
+
+    createPipeline("../../shaders/taa.comp.spv", _taaPipelineLayout, _taaPipeline);
+    createPipeline("../../shaders/tonemap.comp.spv", _toneMapPipelineLayout, _toneMapPipeline);
+
+    _mainDeletionQueue.push_function([=]() {
+        vkDestroyPipeline(_device, _taaPipeline, nullptr);
+        vkDestroyPipeline(_device, _toneMapPipeline, nullptr);
+        vkDestroyPipelineLayout(_device, _taaPipelineLayout, nullptr);
+        vkDestroyPipelineLayout(_device, _toneMapPipelineLayout, nullptr);
+    });
+}
+
+void VulkanEngine::init_ibl_pipelines() {
+    VkPushConstantRange pushRange{};
+    pushRange.offset = 0;
+    pushRange.size = sizeof(IblPushConstants);
+    pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkPipelineLayoutCreateInfo layoutInfo = vkinit::pipeline_layout_create_info();
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &_iblDescriptorLayout;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &pushRange;
+    VK_CHECK(vkCreatePipelineLayout(_device, &layoutInfo, nullptr, &_iblPipelineLayout));
+
+    auto createPipeline = [&](const char* shaderPath, VkPipeline& pipeline) {
+        VkShaderModule shaderModule;
+        if (!vkutil::load_shader_module(shaderPath, _device, &shaderModule)) {
+            fmt::println("Unable to load IBL shader: {}", shaderPath);
+            abort();
+        }
+
+        VkComputePipelineCreateInfo pipelineInfo{ .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        pipelineInfo.layout = _iblPipelineLayout;
+        pipelineInfo.stage = vkinit::pipeline_shader_stage_create_info(VK_SHADER_STAGE_COMPUTE_BIT, shaderModule);
+        VK_CHECK(vkCreateComputePipelines(_device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline));
+        vkDestroyShaderModule(_device, shaderModule, nullptr);
+    };
+
+    createPipeline("../../shaders/irradiance.comp.spv", _irradiancePipeline);
+    createPipeline("../../shaders/prefilter_env.comp.spv", _prefilterEnvironmentPipeline);
+    createPipeline("../../shaders/brdf_lut.comp.spv", _brdfLutPipeline);
+
+    _mainDeletionQueue.push_function([=]() {
+        vkDestroyPipeline(_device, _irradiancePipeline, nullptr);
+        vkDestroyPipeline(_device, _prefilterEnvironmentPipeline, nullptr);
+        vkDestroyPipeline(_device, _brdfLutPipeline, nullptr);
+        vkDestroyPipelineLayout(_device, _iblPipelineLayout, nullptr);
     });
 }
 
@@ -235,15 +294,9 @@ void VulkanEngine::cleanup()
         for (auto & _frame : _frames) {
             vkDestroyCommandPool(_device, _frame._commandPool, nullptr);
             vkDestroyFence(_device, _frame._renderFence, nullptr);
-            vkDestroySemaphore(_device, _frame._renderSemaphore, nullptr);
             vkDestroySemaphore(_device ,_frame._swapchainSemaphore, nullptr);
 
             _frame._deletionQueue.flush();
-        }
-
-        for (auto& mesh : testMeshes) {
-            destroy_buffer(mesh->meshBuffers.indexBuffer);
-            destroy_buffer(mesh->meshBuffers.vertexBuffer);
         }
 
         metalRoughMaterial.clear_resources(_device);
@@ -271,8 +324,6 @@ void VulkanEngine::draw()
     VK_CHECK(vkWaitForFences(_device, 1, &get_current_frame()._renderFence, true, 1000000000));
     get_current_frame()._deletionQueue.flush();
     get_current_frame()._frameDescriptors.clear_pools(_device);
-    // 等到 fence 后将其重置
-    VK_CHECK(vkResetFences(_device, 1, &get_current_frame()._renderFence));
     // 从交换链获取图像，使用 swapchain semaphore 做同步
     uint32_t swapchainImageIndex;
     VkResult e = vkAcquireNextImageKHR(_device, _swapchain, 1000000000, get_current_frame()._swapchainSemaphore, nullptr, &swapchainImageIndex);
@@ -280,6 +331,9 @@ void VulkanEngine::draw()
         resize_requested = true;
         return ;
     }
+    // Only reset after image acquisition succeeds. An early return must leave the fence signaled.
+    VK_CHECK(vkResetFences(_device, 1, &get_current_frame()._renderFence));
+    VkSemaphore renderSemaphore = _renderSemaphores[swapchainImageIndex];
 
     VkCommandBuffer cmd = get_current_frame()._mainCommandBuffer;
     VK_CHECK(vkResetCommandBuffer(cmd, 0));
@@ -287,26 +341,31 @@ void VulkanEngine::draw()
 
     // drawImage: 显存容量的最大; swapchain: 交换链大小; drawExtent: 实际绘制显存
     // 将 drawImage 中的 drawExtent 区域，拉伸复制到 swapchain 上
-    _drawExtent.height = std::min(_swapchainExtent.height, _drawImage.imageExtent.height) * renderScale;
-    _drawExtent.width= std::min(_swapchainExtent.width, _drawImage.imageExtent.width) * renderScale;
+    VkExtent2D nextDrawExtent{
+        static_cast<uint32_t>(std::min(_swapchainExtent.width, _drawImage.imageExtent.width) * renderScale),
+        static_cast<uint32_t>(std::min(_swapchainExtent.height, _drawImage.imageExtent.height) * renderScale)
+    };
+    if (nextDrawExtent.width != _drawExtent.width || nextDrawExtent.height != _drawExtent.height) {
+        _taaHistoryValid = false;
+    }
+    _drawExtent = nextDrawExtent;
 
     VK_CHECK(vkBeginCommandBuffer(cmd, &cmdBeginInfo));
 
-    // 改成画到 drawImage 上，并复制到 swapchain 上
-    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    update_light_matrices();
+    draw_shadow_map(cmd);
 
-    draw_background(cmd);
-
-    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    vkutil::transition_image(cmd, _depthImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    vkutil::transition_image(cmd, _depthImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_ASPECT_DEPTH_BIT);
 
     draw_geometry(cmd);
 
-
-    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkImage finalImage = draw_post_process(cmd);
     vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
-    vkutil::copy_image_to_image(cmd, _drawImage.image, _swapchainImages[swapchainImageIndex], _drawExtent, _swapchainExtent);
+    vkutil::copy_image_to_image(cmd, finalImage, _swapchainImages[swapchainImageIndex], _drawExtent, _swapchainExtent);
     vkutil::transition_image(cmd, _swapchainImages[swapchainImageIndex], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
     draw_imgui(cmd, _swapchainImageViews[swapchainImageIndex]);
@@ -318,8 +377,10 @@ void VulkanEngine::draw()
     // submit
     VkCommandBufferSubmitInfo cmdinfo = vkinit::command_buffer_submit_info(cmd);
     // 等待 swapchain 拿到了就能开始执行，执行结束后释放 render semaphore，说明可以放上屏幕了
-    VkSemaphoreSubmitInfo waitInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,get_current_frame()._swapchainSemaphore);
-    VkSemaphoreSubmitInfo signalInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, get_current_frame()._renderSemaphore);
+    VkSemaphoreSubmitInfo waitInfo = vkinit::semaphore_submit_info(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        get_current_frame()._swapchainSemaphore);
+    VkSemaphoreSubmitInfo signalInfo = vkinit::semaphore_submit_info(
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, renderSemaphore);
 
     VkSubmitInfo2 submit = vkinit::submit_info(&cmdinfo,&signalInfo,&waitInfo);
 
@@ -334,7 +395,7 @@ void VulkanEngine::draw()
     presentInfo.pSwapchains = &_swapchain;
     presentInfo.swapchainCount = 1;
 
-    presentInfo.pWaitSemaphores = &get_current_frame()._renderSemaphore;
+    presentInfo.pWaitSemaphores = &renderSemaphore;
     presentInfo.waitSemaphoreCount = 1;
 
     presentInfo.pImageIndices = &swapchainImageIndex;
@@ -347,25 +408,148 @@ void VulkanEngine::draw()
     _frameNumber++;
 }
 
-void VulkanEngine::draw_background(VkCommandBuffer cmd) {
-    // VkClearColorValue clearValue;
-    // float flash = std::abs(std::sin(_frameNumber / 120.f));
-    // clearValue = { { 0.f, 0.f, flash, 1.f } };
-    // // 设置覆盖子资源的范围为全部。注意 mipmap 是在创建 vkimage 时指定的，这里只是指定范围
-    // VkImageSubresourceRange clearRange = vkinit::image_subresource_range(VK_IMAGE_ASPECT_COLOR_BIT);
-    // vkCmdClearColorImage(cmd, _drawImage.image, VK_IMAGE_LAYOUT_GENERAL, &clearValue, 1, &clearRange);
+void VulkanEngine::update_light_matrices() {
+    glm::vec3 lightDirection = glm::normalize(glm::vec3(sceneData.sunlightDirection));
+    glm::vec3 sceneCenter{ 0.f, 0.f, 0.f };
+    glm::vec3 up = std::abs(lightDirection.y) > 0.98f ? glm::vec3(0.f, 0.f, 1.f) : glm::vec3(0.f, 1.f, 0.f);
+    glm::mat4 lightView = glm::lookAt(sceneCenter + lightDirection * shadowArea * 2.f, sceneCenter, up);
+    glm::mat4 lightProjection = glm::ortho(-shadowArea, shadowArea, -shadowArea, shadowArea,
+        shadowArea * 4.f, 0.1f);
+    lightProjection[1][1] *= -1.f;
+    _lightViewProjection = lightProjection * lightView;
+    sceneData.lightViewproj = _lightViewProjection;
+}
 
-    ComputeEffect& effect = backgroundEffects[currentBackgroundEffect];
+void VulkanEngine::draw_shadow_map(VkCommandBuffer cmd) {
+    vkutil::transition_image(cmd, _shadowDepthImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_ASPECT_DEPTH_BIT);
 
-    // bind the background compute pipeline
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, effect.pipeline);
+    ShadowSceneData shadowData{ _lightViewProjection };
+    AllocatedBuffer sceneBuffer = create_buffer(sizeof(ShadowSceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VMA_MEMORY_USAGE_CPU_TO_GPU);
+    *static_cast<ShadowSceneData*>(sceneBuffer.allocation->GetMappedData()) = shadowData;
+    get_current_frame()._deletionQueue.push_function([=, this]() { destroy_buffer(sceneBuffer); });
 
-    // bind the descriptor set containing the draw image for the compute pipeline
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _gradientPipelineLayout, 0, 1, &_drawImageDescriptors, 0, nullptr);
+    VkDescriptorSet sceneDescriptor = get_current_frame()._frameDescriptors.allocate(_device, _shadowSceneDescriptorLayout);
+    DescriptorWriter sceneWriter;
+    sceneWriter.write_buffer(0, sceneBuffer.buffer, sizeof(ShadowSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    sceneWriter.update_set(_device, sceneDescriptor);
 
-    vkCmdPushConstants(cmd, _gradientPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ComputePushConstants), &effect.data);
-    // 每一个工作组是 16x16
-    vkCmdDispatch(cmd, std::ceil(_drawExtent.width / 16.0), std::ceil(_drawExtent.height / 16.0), 1);
+    VkRenderingAttachmentInfo depthAttachment = vkinit::depth_attachment_info(
+        _shadowDepthImage.imageView, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    VkRenderingInfo renderInfo = vkinit::rendering_info(_shadowExtent, nullptr, &depthAttachment);
+    vkCmdBeginRendering(cmd, &renderInfo);
+
+    VkViewport viewport{ 0.f, 0.f, static_cast<float>(_shadowExtent.width),
+        static_cast<float>(_shadowExtent.height), 0.f, 1.f };
+    VkRect2D scissor{ { 0, 0 }, _shadowExtent };
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _shadowPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _shadowPipelineLayout,
+        0, 1, &sceneDescriptor, 0, nullptr);
+
+    for (const RenderObject& renderObject : mainDrawContext.OpaqueSurfaces) {
+        vkCmdBindIndexBuffer(cmd, renderObject.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _shadowPipelineLayout,
+            1, 1, &renderObject.material->materialSet, 0, nullptr);
+
+        GPUDrawPushConstants pushConstants;
+        pushConstants.vertexBuffer = renderObject.vertexBufferAddress;
+        pushConstants.worldMatrix = renderObject.transform;
+        vkCmdPushConstants(cmd, _shadowPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+            sizeof(GPUDrawPushConstants), &pushConstants);
+        vkCmdDrawIndexed(cmd, renderObject.indexCount, 1, renderObject.firstIndex, 0, 0);
+    }
+
+    vkCmdEndRendering(cmd);
+    vkutil::transition_image(cmd, _shadowDepthImage.image, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+}
+
+VkImage VulkanEngine::draw_post_process(VkCommandBuffer cmd) {
+    vkutil::transition_image(cmd, _drawImage.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    VkImageView hdrSourceView = _drawImage.imageView;
+    if (taaEnabled) {
+        vkutil::transition_image(cmd, _depthImage.image, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+
+        int writeIndex = _frameNumber % 2;
+        int readIndex = 1 - writeIndex;
+        VkImageLayout oldHistoryLayout = _taaImageInitialized[writeIndex]
+            ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        vkutil::transition_image(cmd, _taaHistoryImages[writeIndex].image, oldHistoryLayout, VK_IMAGE_LAYOUT_GENERAL);
+
+        TaaData taaData{};
+        taaData.inverseViewProjection = glm::inverse(sceneData.viewproj);
+        taaData.previousViewProjection = _previousViewProjection;
+        taaData.renderSize = glm::vec4(_drawExtent.width, _drawExtent.height, 0.f, 0.f);
+        taaData.settings = glm::vec4(taaFeedback, _taaHistoryValid ? 1.f : 0.f, 0.f, 0.f);
+        AllocatedBuffer taaBuffer = create_buffer(sizeof(TaaData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VMA_MEMORY_USAGE_CPU_TO_GPU);
+        *static_cast<TaaData*>(taaBuffer.allocation->GetMappedData()) = taaData;
+        get_current_frame()._deletionQueue.push_function([=, this]() { destroy_buffer(taaBuffer); });
+
+        VkDescriptorSet taaSet = get_current_frame()._frameDescriptors.allocate(_device, _taaDescriptorLayout);
+        DescriptorWriter taaWriter;
+        taaWriter.write_image(0, _drawImage.imageView, _defaultSamplerLinear,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        taaWriter.write_image(1, _depthImage.imageView, _defaultSamplerNearest,
+            VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        VkImageView historyView = _taaHistoryValid ? _taaHistoryImages[readIndex].imageView : _drawImage.imageView;
+        taaWriter.write_image(2, historyView, _defaultSamplerLinear, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        taaWriter.write_image(3, _taaHistoryImages[writeIndex].imageView, VK_NULL_HANDLE,
+            VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        taaWriter.write_buffer(4, taaBuffer.buffer, sizeof(TaaData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+        taaWriter.update_set(_device, taaSet);
+
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _taaPipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _taaPipelineLayout,
+            0, 1, &taaSet, 0, nullptr);
+        vkCmdDispatch(cmd, static_cast<uint32_t>(std::ceil(_drawExtent.width / 8.0)),
+            static_cast<uint32_t>(std::ceil(_drawExtent.height / 8.0)), 1);
+        vkutil::transition_image(cmd, _taaHistoryImages[writeIndex].image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        _taaImageInitialized[writeIndex] = true;
+        _taaHistoryValid = true;
+        hdrSourceView = _taaHistoryImages[writeIndex].imageView;
+    } else {
+        _taaHistoryValid = false;
+    }
+
+    vkutil::transition_image(cmd, _finalImage.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    ToneMapData toneData{};
+    toneData.renderSize = glm::vec4(_drawExtent.width, _drawExtent.height, 0.f, 0.f);
+    toneData.settings = glm::vec4(exposure, bloomThreshold, bloomStrength, bloomRadius);
+    toneData.outputSettings = glm::vec4(_swapchainUsesSrgbFormat ? 0.f : 1.f, 0.f, 0.f, 0.f);
+    AllocatedBuffer toneBuffer = create_buffer(sizeof(ToneMapData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VMA_MEMORY_USAGE_CPU_TO_GPU);
+    *static_cast<ToneMapData*>(toneBuffer.allocation->GetMappedData()) = toneData;
+    get_current_frame()._deletionQueue.push_function([=, this]() { destroy_buffer(toneBuffer); });
+
+    VkDescriptorSet toneSet = get_current_frame()._frameDescriptors.allocate(_device, _toneMapDescriptorLayout);
+    DescriptorWriter toneWriter;
+    toneWriter.write_image(0, hdrSourceView, _defaultSamplerLinear, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    toneWriter.write_image(1, _finalImage.imageView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    toneWriter.write_buffer(2, toneBuffer.buffer, sizeof(ToneMapData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    toneWriter.update_set(_device, toneSet);
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _toneMapPipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _toneMapPipelineLayout,
+        0, 1, &toneSet, 0, nullptr);
+    vkCmdDispatch(cmd, static_cast<uint32_t>(std::ceil(_drawExtent.width / 8.0)),
+        static_cast<uint32_t>(std::ceil(_drawExtent.height / 8.0)), 1);
+    vkutil::transition_image(cmd, _finalImage.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+    _previousViewProjection = sceneData.viewproj;
+    return _finalImage.image;
 }
 
 void VulkanEngine::run()
@@ -390,12 +574,9 @@ void VulkanEngine::run()
                 }
             }
 
-            if (e.type == SDL_KEYDOWN) {
-                const SDL_Keycode key = e.key.keysym.sym;
-                fmt::print("Key: {}\n", SDL_GetKeyName(key));
-            }
-            mainCamera.processSDLEvent(e);
             ImGui_ImplSDL2_ProcessEvent(&e);
+            ImGuiIO& io = ImGui::GetIO();
+            mainCamera.processSDLEvent(e, io.WantCaptureMouse, io.WantCaptureKeyboard);
         }
 
         // do not draw if we are minimized
@@ -414,19 +595,40 @@ void VulkanEngine::run()
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
 
-        if (ImGui::Begin("background")) {
-            ImGui::SliderFloat("Render Scale", &renderScale, 0.3f, 1.f);
+        ImGui::SetNextWindowPos(ImVec2(16.f, 16.f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(390.f, 520.f), ImGuiCond_FirstUseEver);
+        if (ImGui::Begin("Renderer", nullptr, ImGuiWindowFlags_NoCollapse)) {
+            ImGui::PushItemWidth(210.f);
+            ImGui::Text("%.1f ms  %.0f FPS", 1000.f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
 
-            ComputeEffect& selected = backgroundEffects[currentBackgroundEffect];
+            ImGui::SliderFloat("Render scale", &renderScale, 0.3f, 1.f);
+            ImGui::SliderFloat("Move speed", &mainCamera.moveSpeed, 0.5f, 10.f, "%.1f");
 
-            ImGui::Text("Selected effect: ", selected.name);
+            ImGui::Separator();
+            const char* debugViews[] = {
+                "Final", "Albedo", "Normal", "Metallic", "Roughness", "Direct", "IBL", "Shadow", "Emissive",
+                "Diffuse IBL", "Specular IBL"
+            };
+            if (ImGui::Combo("Debug view", &debugView, debugViews, IM_ARRAYSIZE(debugViews))) {
+                _taaHistoryValid = false;
+            }
+            ImGui::SliderFloat("Sun intensity", &sunIntensity, 0.f, 20.f);
+            ImGui::SliderFloat("IBL strength", &iblStrength, 0.f, 2.f);
+            ImGui::SliderFloat("Normal strength", &normalStrength, 0.f, 2.f);
+            ImGui::SliderFloat("Emissive strength", &emissiveStrength, 0.f, 10.f);
+            ImGui::SliderFloat("Shadow bias", &shadowBias, 0.0001f, 0.01f, "%.4f");
+            ImGui::SliderFloat("Shadow area", &shadowArea, 10.f, 250.f);
 
-            ImGui::SliderInt("Effect Index", &currentBackgroundEffect,0, backgroundEffects.size() - 1);
-
-            ImGui::InputFloat4("data1",(float*)& selected.data.data1);
-            ImGui::InputFloat4("data2",(float*)& selected.data.data2);
-            ImGui::InputFloat4("data3",(float*)& selected.data.data3);
-            ImGui::InputFloat4("data4",(float*)& selected.data.data4);
+            ImGui::Separator();
+            ImGui::Checkbox("TAA", &taaEnabled);
+            if (taaEnabled) {
+                ImGui::SliderFloat("TAA feedback", &taaFeedback, 0.f, 0.98f);
+            }
+            ImGui::SliderFloat("Exposure", &exposure, 0.1f, 5.f);
+            ImGui::SliderFloat("Bloom threshold", &bloomThreshold, 0.f, 5.f);
+            ImGui::SliderFloat("Bloom strength", &bloomStrength, 0.f, 2.f);
+            ImGui::SliderFloat("Bloom radius", &bloomRadius, 1.f, 24.f);
+            ImGui::PopItemWidth();
         }
         ImGui::End();
 
@@ -515,6 +717,7 @@ void VulkanEngine::init_swapchain() {
     drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     drawImageUsages |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     drawImageUsages |= VK_IMAGE_USAGE_STORAGE_BIT;
+    drawImageUsages |= VK_IMAGE_USAGE_SAMPLED_BIT;
 
     // 图像本身的属性
     VkImageCreateInfo rimg_info = vkinit::image_create_info(_drawImage.imageFormat, drawImageUsages, drawImageExtent);
@@ -537,6 +740,7 @@ void VulkanEngine::init_swapchain() {
     _depthImage.imageExtent = drawImageExtent;
     VkImageUsageFlags depthImageUsages{};
     depthImageUsages |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    depthImageUsages |= VK_IMAGE_USAGE_SAMPLED_BIT;
 
     VkImageCreateInfo dimg_info = vkinit::image_create_info(_depthImage.imageFormat, depthImageUsages, drawImageExtent);
 
@@ -548,12 +752,28 @@ void VulkanEngine::init_swapchain() {
 
     VK_CHECK(vkCreateImageView(_device, &dview_info, nullptr, &_depthImage.imageView));
 
+    for (AllocatedImage& historyImage : _taaHistoryImages) {
+        historyImage = create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
+    _finalImage = create_image(drawImageExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+    VkExtent3D shadowImageExtent{ _shadowExtent.width, _shadowExtent.height, 1 };
+    _shadowDepthImage = create_image(shadowImageExtent, VK_FORMAT_D32_SFLOAT,
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+
     _mainDeletionQueue.push_function([=]() {
         vkDestroyImageView(_device, _drawImage.imageView, nullptr);
         vmaDestroyImage(_allocator, _drawImage.image, _drawImage.allocation);
 
         vkDestroyImageView(_device, _depthImage.imageView, nullptr);
         vmaDestroyImage(_allocator, _depthImage.image, _depthImage.allocation);
+
+        destroy_image(_taaHistoryImages[0]);
+        destroy_image(_taaHistoryImages[1]);
+        destroy_image(_finalImage);
+        destroy_image(_shadowDepthImage);
     });
 }
 void VulkanEngine::init_commands() {
@@ -580,7 +800,6 @@ void VulkanEngine::init_sync_structures() {
 
     for (int i = 0; i < FRAME_OVERLAP; i++) {
         VK_CHECK(vkCreateFence(_device, &fenceCreateInfo, nullptr, &_frames[i]._renderFence));
-        VK_CHECK(vkCreateSemaphore(_device, &semaphoreCreateInfo, nullptr, &_frames[i]._renderSemaphore));
         VK_CHECK(vkCreateSemaphore(_device, &semaphoreCreateInfo, nullptr, &_frames[i]._swapchainSemaphore));
     }
 
@@ -621,18 +840,32 @@ void VulkanEngine::create_swapchain(uint32_t width, uint32_t height) {
         .value();
 
     _swapchainExtent = vkbSwapchain.extent;
+    _swapchainImageFormat = vkbSwapchain.image_format;
+    _swapchainUsesSrgbFormat = _swapchainImageFormat == VK_FORMAT_B8G8R8A8_SRGB
+        || _swapchainImageFormat == VK_FORMAT_R8G8B8A8_SRGB;
     _swapchain = vkbSwapchain.swapchain;
     _swapchainImages = vkbSwapchain.get_images().value();
     _swapchainImageViews = vkbSwapchain.get_image_views().value();
 
+    VkSemaphoreCreateInfo semaphoreInfo = vkinit::semaphore_create_info();
+    _renderSemaphores.resize(_swapchainImages.size());
+    for (VkSemaphore& semaphore : _renderSemaphores) {
+        VK_CHECK(vkCreateSemaphore(_device, &semaphoreInfo, nullptr, &semaphore));
+    }
+
 }
 
 void VulkanEngine::destroy_swapchain() {
-    vkDestroySwapchainKHR(_device, _swapchain, nullptr);
-    // 从句柄销毁其指向的资源
     for (auto & _swapchainImageView : _swapchainImageViews) {
         vkDestroyImageView(_device, _swapchainImageView, nullptr);
     }
+    for (VkSemaphore semaphore : _renderSemaphores) {
+        vkDestroySemaphore(_device, semaphore, nullptr);
+    }
+    vkDestroySwapchainKHR(_device, _swapchain, nullptr);
+    _swapchainImageViews.clear();
+    _swapchainImages.clear();
+    _renderSemaphores.clear();
 }
 
 void VulkanEngine::init_imgui() {
@@ -710,62 +943,6 @@ void VulkanEngine::draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView) 
     vkCmdEndRendering(cmd);
 }
 
-// void VulkanEngine::init_triangle_pipeline() {
-//     VkShaderModule triangleFragShader;
-//     if (!vkutil::load_shader_module("../../shaders/colored_triangle.frag.spv", _device, &triangleFragShader)) {
-//         fmt::print("Error when building the triangle fragment shader module");
-//     } else {
-//         fmt::print("Triangle fragment shader succesfully loaded");
-//     }
-//
-//     VkShaderModule triangleVertexShader;
-//     if (!vkutil::load_shader_module("../../shaders/colored_triangle.vert.spv", _device, &triangleVertexShader)) {
-//         fmt::print("Error when building the triangle vertex shader module");
-//     } else {
-//         fmt::print("Triangle vertex shader succesfully loaded");
-//     }
-//
-//     //build the pipeline layout that controls the inputs/outputs of the shader
-//     //we are not using descriptor sets or other systems yet, so no need to use anything other than empty default
-//     VkPipelineLayoutCreateInfo pipeline_layout_info = vkinit::pipeline_layout_create_info();
-//     VK_CHECK(vkCreatePipelineLayout(_device, &pipeline_layout_info, nullptr, &_trianglePipelineLayout));
-//
-//     PipelineBuilder pipelineBuilder;
-//
-//     //use the triangle layout we created
-//     pipelineBuilder._pipelineLayout = _trianglePipelineLayout;
-//     //connecting the vertex and pixel shaders to the pipeline
-//     pipelineBuilder.set_shaders(triangleVertexShader, triangleFragShader);
-//     //it will draw triangles
-//     pipelineBuilder.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-//     //filled triangles
-//     pipelineBuilder.set_polygon_mode(VK_POLYGON_MODE_FILL);
-//     //no backface culling
-//     pipelineBuilder.set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
-//     //no multisampling
-//     pipelineBuilder.set_multisampling_none();
-//     //no blending
-//     pipelineBuilder.disable_blending();
-//     //no depth testing
-//     pipelineBuilder.disable_depthtest();
-//
-//     //connect the image format we will draw into, from draw image
-//     pipelineBuilder.set_color_attachment_format(_drawImage.imageFormat);
-//     pipelineBuilder.set_depth_format(_depthImage.imageFormat);
-//
-//     //finally build the pipeline
-//     _trianglePipeline = pipelineBuilder.build_pipeline(_device);
-//
-//     //clean structures
-//     vkDestroyShaderModule(_device, triangleFragShader, nullptr);
-//     vkDestroyShaderModule(_device, triangleVertexShader, nullptr);
-//
-//     _mainDeletionQueue.push_function([&]() {
-//         vkDestroyPipelineLayout(_device, _trianglePipelineLayout, nullptr);
-//         vkDestroyPipeline(_device, _trianglePipeline, nullptr);
-//     });
-// }
-
 void VulkanEngine::draw_geometry(VkCommandBuffer cmd) {
     //allocate a new uniform buffer for the scene data
     AllocatedBuffer gpuSceneDataBuffer = create_buffer(sizeof(GPUSceneData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
@@ -784,38 +961,32 @@ void VulkanEngine::draw_geometry(VkCommandBuffer cmd) {
     // 绑定描述符和数据
     DescriptorWriter writer;
     writer.write_buffer(0, gpuSceneDataBuffer.buffer, sizeof(GPUSceneData), 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    writer.write_image(1, _prefilteredEnvironmentImage.imageView, _environmentSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(2, _irradianceImage.imageView, _environmentSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(3, _shadowDepthImage.imageView, _shadowSampler, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(4, _brdfLutImage.imageView, _defaultSamplerLinear,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.update_set(_device, globalDescriptor);
 
-    //begin a render pass connected to our draw image
-    VkRenderingAttachmentInfo colorAttachment = vkinit::attachment_info(_drawImage.imageView, nullptr, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    // loadOp clear 0, storeOp store
-    VkRenderingAttachmentInfo depthAttachment = vkinit::depth_attachment_info(_depthImage.imageView, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL);
+    VkClearValue clearValue{};
+    clearValue.color = { { 0.02f, 0.02f, 0.025f, 1.f } };
+    VkRenderingAttachmentInfo colorAttachment = vkinit::attachment_info(
+        _drawImage.imageView, &clearValue, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo depthAttachment = vkinit::depth_attachment_info(
+        _depthImage.imageView, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
     VkRenderingInfo renderInfo = vkinit::rendering_info(_drawExtent, &colorAttachment, &depthAttachment);
     vkCmdBeginRendering(cmd, &renderInfo);
-
-    // vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _trianglePipeline);
-
-    // vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _meshPipeline);
-
-    //bind a texture
-    // VkDescriptorSet imageSet = get_current_frame()._frameDescriptors.allocate(_device, _singleImageDescriptorLayout);
-    // {
-    //     DescriptorWriter writer;
-    //     writer.write_image(0, _errorCheckerboardImage.imageView, _defaultSamplerNearest, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-    //
-    //     writer.update_set(_device, imageSet);
-    // }
-
-    // vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, _meshPipelineLayout, 0, 1, &imageSet, 0, nullptr);
-
 
     //set dynamic viewport and scissor
     VkViewport viewport = {};
     viewport.x = 0;
     viewport.y = 0;
-    viewport.width = _drawExtent.width;
-    viewport.height = _drawExtent.height;
+    viewport.width = static_cast<float>(_drawExtent.width);
+    viewport.height = static_cast<float>(_drawExtent.height);
     viewport.minDepth = 0.f;
     viewport.maxDepth = 1.f;
 
@@ -828,53 +999,6 @@ void VulkanEngine::draw_geometry(VkCommandBuffer cmd) {
     scissor.extent.height = _drawExtent.height;
 
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-
-    // //launch a draw command to draw 3 vertices
-    // vkCmdDraw(cmd, 3, 1, 0, 0);
-
-
-
-    // GPUDrawPushConstants push_constants;
-    // // push_constants.worldMatrix = glm::mat4{ 1.f };
-    // // push_constants.vertexBuffer = rectangle.vertexBufferAddress;
-    // //
-    // // vkCmdPushConstants(cmd, _meshPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GPUDrawPushConstants), &push_constants);
-    // // vkCmdBindIndexBuffer(cmd, rectangle.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-    // //
-    // // vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
-    //
-    // // draw gltf
-    // glm::mat4 view = glm::translate(glm::vec3{ 0,0,-5 });
-    // // camera projection
-    // glm::mat4 projection = glm::perspective(glm::radians(70.f), (float)_drawExtent.width / (float)_drawExtent.height, 10000.f, 0.1f);
-    //
-    // // invert the Y direction on projection matrix so that we are more similar
-    // // to opengl and gltf axis
-    // projection[1][1] *= -1;
-    //
-    // push_constants.worldMatrix = projection * view;
-    // push_constants.vertexBuffer = testMeshes[2]->meshBuffers.vertexBufferAddress;
-    //
-    // vkCmdPushConstants(cmd, _meshPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(GPUDrawPushConstants), &push_constants);
-    // vkCmdBindIndexBuffer(cmd, testMeshes[2]->meshBuffers.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-    //
-    // vkCmdDrawIndexed(cmd, testMeshes[2]->surfaces[0].count, 1, testMeshes[2]->surfaces[0].startIndex, 0, 0);
-
-    // for (const RenderObject& draw : mainDrawContext.OpaqueSurfaces) {
-    //
-    //     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->pipeline);
-    //     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->layout, 0,1, &globalDescriptor,0,nullptr );
-    //     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->layout, 1,1, &draw.material->materialSet,0,nullptr );
-    //
-    //     vkCmdBindIndexBuffer(cmd, draw.indexBuffer,0,VK_INDEX_TYPE_UINT32);
-    //
-    //     GPUDrawPushConstants pushConstants;
-    //     pushConstants.vertexBuffer = draw.vertexBufferAddress;
-    //     pushConstants.worldMatrix = draw.transform;
-    //     vkCmdPushConstants(cmd, draw.material->pipeline->layout, VK_SHADER_STAGE_VERTEX_BIT,0, sizeof(GPUDrawPushConstants), &pushConstants);
-    //
-    //     vkCmdDrawIndexed(cmd, draw.indexCount,1, draw.firstIndex,0,0);
-    // }
 
     auto draw = [&](const RenderObject& draw) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.material->pipeline->pipeline);
@@ -980,110 +1104,118 @@ GPUMeshBuffers VulkanEngine::uploadMesh(std::span<uint32_t> indices, std::span<V
     return newSurface;
 }
 
-// void VulkanEngine::init_mesh_pipeline() {
-//     VkShaderModule triangleFragShader;
-//     if (!vkutil::load_shader_module("../../shaders/tex_image.frag.spv", _device, &triangleFragShader)) {
-//         fmt::print("Error when building the fragment shader \n");
-//     }
-//     else {
-//         fmt::print("Triangle fragment shader succesfully loaded \n");
-//     }
-//
-//     VkShaderModule triangleVertexShader;
-//     if (!vkutil::load_shader_module("../../shaders/colored_triangle_mesh.vert.spv", _device, &triangleVertexShader)) {
-//         fmt::print("Error when building the vertex shader \n");
-//     }
-//     else {
-//         fmt::print("Triangle vertex shader succesfully loaded \n");
-//     }
-//
-//     VkPushConstantRange bufferRange{};
-//     bufferRange.offset = 0;
-//     bufferRange.size = sizeof(GPUDrawPushConstants);
-//     bufferRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-//
-//     VkPipelineLayoutCreateInfo pipeline_layout_info = vkinit::pipeline_layout_create_info();
-//     pipeline_layout_info.pPushConstantRanges = &bufferRange;
-//     pipeline_layout_info.pushConstantRangeCount = 1;
-//     pipeline_layout_info.pSetLayouts = &_singleImageDescriptorLayout;
-//     pipeline_layout_info.setLayoutCount = 1;
-//     VK_CHECK(vkCreatePipelineLayout(_device, &pipeline_layout_info, nullptr, &_meshPipelineLayout));
-//
-//     PipelineBuilder pipelineBuilder;
-//
-//     //use the triangle layout we created
-//     pipelineBuilder._pipelineLayout = _meshPipelineLayout;
-//     //connecting the vertex and pixel shaders to the pipeline
-//     pipelineBuilder.set_shaders(triangleVertexShader, triangleFragShader);
-//     //it will draw triangles
-//     pipelineBuilder.set_input_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-//     //filled triangles
-//     pipelineBuilder.set_polygon_mode(VK_POLYGON_MODE_FILL);
-//     //no backface culling
-//     pipelineBuilder.set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_CLOCKWISE);
-//     //no multisampling
-//     pipelineBuilder.set_multisampling_none();
-//     //no blending
-//     pipelineBuilder.disable_blending();
-//     //pipelineBuilder.enable_blending_additive();
-//
-//     // pipelineBuilder.disable_depthtest();
-//     pipelineBuilder.enable_depthtest(true, VK_COMPARE_OP_GREATER_OR_EQUAL);
-//
-//     //connect the image format we will draw into, from draw image
-//     pipelineBuilder.set_color_attachment_format(_drawImage.imageFormat);
-//     pipelineBuilder.set_depth_format(_depthImage.imageFormat);
-//
-//     //finally build the pipeline
-//     _meshPipeline = pipelineBuilder.build_pipeline(_device);
-//
-//     //clean structures
-//     vkDestroyShaderModule(_device, triangleFragShader, nullptr);
-//     vkDestroyShaderModule(_device, triangleVertexShader, nullptr);
-//
-//     _mainDeletionQueue.push_function([&]() {
-//         vkDestroyPipelineLayout(_device, _meshPipelineLayout, nullptr);
-//         vkDestroyPipeline(_device, _meshPipeline, nullptr);
-//     });
-// }
+void VulkanEngine::create_environment_maps() {
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    float* hdrPixels = stbi_loadf("../../assets/studio_small_09_1k.hdr", &width, &height, &channels, 4);
+    if (!hdrPixels) {
+        fmt::println("Unable to load HDR environment: {}", stbi_failure_reason());
+        abort();
+    }
+
+    std::vector<uint32_t> halfPixels(static_cast<size_t>(width) * height * 2);
+    for (size_t pixel = 0; pixel < static_cast<size_t>(width) * height; ++pixel) {
+        glm::vec4 color{
+            hdrPixels[pixel * 4], hdrPixels[pixel * 4 + 1],
+            hdrPixels[pixel * 4 + 2], hdrPixels[pixel * 4 + 3]
+        };
+        color = glm::clamp(color, 0.f, 65000.f);
+        halfPixels[pixel * 2] = glm::packHalf2x16(glm::vec2(color.r, color.g));
+        halfPixels[pixel * 2 + 1] = glm::packHalf2x16(glm::vec2(color.b, 1.f));
+    }
+    stbi_image_free(hdrPixels);
+
+    _environmentImage = create_image(halfPixels.data(), halfPixels.size() * sizeof(uint32_t),
+        VkExtent3D{ static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 },
+        VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT, true);
+
+    constexpr VkFormat iblFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    constexpr VkImageUsageFlags iblUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    _irradianceImage = create_image(VkExtent3D{ 64, 32, 1 }, iblFormat, iblUsage);
+    _prefilteredEnvironmentImage = create_image(VkExtent3D{ 256, 128, 1 }, iblFormat, iblUsage, true);
+    _brdfLutImage = create_image(VkExtent3D{ 256, 256, 1 }, iblFormat, iblUsage);
+
+    uint32_t prefilterMipCount = static_cast<uint32_t>(
+        std::floor(std::log2(std::max(_prefilteredEnvironmentImage.imageExtent.width,
+            _prefilteredEnvironmentImage.imageExtent.height)))) + 1;
+    std::vector<VkImageView> prefilterMipViews(prefilterMipCount);
+    std::vector<VkDescriptorSet> prefilterSets(prefilterMipCount);
+
+    auto createMipView = [&](uint32_t mipLevel) {
+        VkImageViewCreateInfo viewInfo = vkinit::imageview_create_info(iblFormat,
+            _prefilteredEnvironmentImage.image, VK_IMAGE_ASPECT_COLOR_BIT);
+        viewInfo.subresourceRange.baseMipLevel = mipLevel;
+        viewInfo.subresourceRange.levelCount = 1;
+        VkImageView view;
+        VK_CHECK(vkCreateImageView(_device, &viewInfo, nullptr, &view));
+        return view;
+    };
+    auto createFilterSet = [&](VkImageView outputView) {
+        VkDescriptorSet set = globalDescriptorAllocator.allocate(_device, _iblDescriptorLayout);
+        DescriptorWriter writer;
+        writer.write_image(0, _environmentImage.imageView, _environmentSampler,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        writer.write_image(1, outputView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        writer.update_set(_device, set);
+        return set;
+    };
+
+    for (uint32_t mip = 0; mip < prefilterMipCount; ++mip) {
+        prefilterMipViews[mip] = createMipView(mip);
+        prefilterSets[mip] = createFilterSet(prefilterMipViews[mip]);
+    }
+    VkDescriptorSet irradianceSet = createFilterSet(_irradianceImage.imageView);
+    VkDescriptorSet brdfSet = createFilterSet(_brdfLutImage.imageView);
+
+    immediate_submit([&](VkCommandBuffer cmd) {
+        vkutil::transition_image(cmd, _irradianceImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_GENERAL);
+        vkutil::transition_image(cmd, _prefilteredEnvironmentImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_GENERAL);
+        vkutil::transition_image(cmd, _brdfLutImage.image, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_GENERAL);
+
+        auto dispatch = [&](VkPipeline pipeline, VkDescriptorSet set, const IblPushConstants& params) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, _iblPipelineLayout,
+                0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cmd, _iblPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                0, sizeof(IblPushConstants), &params);
+            vkCmdDispatch(cmd, (params.width + 7) / 8, (params.height + 7) / 8, 1);
+        };
+
+        dispatch(_irradiancePipeline, irradianceSet, IblPushConstants{ 64, 32, 512, 0.f });
+        for (uint32_t mip = 0; mip < prefilterMipCount; ++mip) {
+            uint32_t mipWidth = std::max(256u >> mip, 1u);
+            uint32_t mipHeight = std::max(128u >> mip, 1u);
+            float roughness = static_cast<float>(mip) / static_cast<float>(prefilterMipCount - 1);
+            dispatch(_prefilterEnvironmentPipeline, prefilterSets[mip],
+                IblPushConstants{ mipWidth, mipHeight, 512, roughness });
+        }
+        dispatch(_brdfLutPipeline, brdfSet, IblPushConstants{ 256, 256, 512, 0.f });
+
+        vkutil::transition_image(cmd, _irradianceImage.image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vkutil::transition_image(cmd, _prefilteredEnvironmentImage.image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        vkutil::transition_image(cmd, _brdfLutImage.image, VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    });
+
+    for (VkImageView view : prefilterMipViews) {
+        vkDestroyImageView(_device, view, nullptr);
+    }
+}
 
 void VulkanEngine::init_default_data() {
-    // std::array<Vertex,4> rect_vertices;
-    //
-    // rect_vertices[0].position = {0.5,-0.5, 0};
-    // rect_vertices[1].position = {0.5,0.5, 0};
-    // rect_vertices[2].position = {-0.5,-0.5, 0};
-    // rect_vertices[3].position = {-0.5,0.5, 0};
-    //
-    // rect_vertices[0].color = {0,0, 0,1};
-    // rect_vertices[1].color = { 0.5,0.5,0.5 ,1};
-    // rect_vertices[2].color = { 1,0, 0,1 };
-    // rect_vertices[3].color = { 0,1, 0,1 };
-    //
-    // std::array<uint32_t,6> rect_indices;
-    //
-    // rect_indices[0] = 0;
-    // rect_indices[1] = 1;
-    // rect_indices[2] = 2;
-    //
-    // rect_indices[3] = 2;
-    // rect_indices[4] = 1;
-    // rect_indices[5] = 3;
-    //
-    // rectangle = uploadMesh(rect_indices,rect_vertices);
-
-    //3 default textures, white, grey, black. 1 pixel each
+    // Default white texture used by materials with missing inputs.
     uint32_t white = glm::packUnorm4x8(glm::vec4(1, 1, 1, 1));
     _whiteImage = create_image((void*)&white, VkExtent3D{ 1, 1, 1 }, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_SAMPLED_BIT);
 
-    uint32_t grey = glm::packUnorm4x8(glm::vec4(0.66f, 0.66f, 0.66f, 1));
-    _greyImage = create_image((void*)&grey, VkExtent3D{ 1, 1, 1 }, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_USAGE_SAMPLED_BIT);
-
     uint32_t black = glm::packUnorm4x8(glm::vec4(0, 0, 0, 0));
-    _blackImage = create_image((void*)&black, VkExtent3D{ 1, 1, 1 }, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_USAGE_SAMPLED_BIT);
 
     //checkerboard image
     uint32_t magenta = glm::packUnorm4x8(glm::vec4(1, 0, 1, 1));
@@ -1096,10 +1228,17 @@ void VulkanEngine::init_default_data() {
     _errorCheckerboardImage = create_image(pixels.data(), VkExtent3D{16, 16, 1}, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_SAMPLED_BIT);
 
+    uint32_t flatNormal = glm::packUnorm4x8(glm::vec4(0.5f, 0.5f, 1.f, 1.f));
+    _flatNormalImage = create_image(&flatNormal, VkExtent3D{ 1, 1, 1 }, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_IMAGE_USAGE_SAMPLED_BIT);
+
     VkSamplerCreateInfo sampl = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 
     sampl.magFilter = VK_FILTER_NEAREST;
     sampl.minFilter = VK_FILTER_NEAREST;
+    sampl.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampl.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampl.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
     vkCreateSampler(_device, &sampl, nullptr, &_defaultSamplerNearest);
 
@@ -1107,61 +1246,39 @@ void VulkanEngine::init_default_data() {
     sampl.minFilter = VK_FILTER_LINEAR;
     vkCreateSampler(_device, &sampl, nullptr, &_defaultSamplerLinear);
 
+    sampl.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampl.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampl.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampl.minLod = 0.f;
+    sampl.maxLod = VK_LOD_CLAMP_NONE;
+    vkCreateSampler(_device, &sampl, nullptr, &_environmentSampler);
+
+    VkSamplerCreateInfo shadowSamplerInfo{ .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    shadowSamplerInfo.magFilter = VK_FILTER_NEAREST;
+    shadowSamplerInfo.minFilter = VK_FILTER_NEAREST;
+    shadowSamplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    shadowSamplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    shadowSamplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    shadowSamplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    vkCreateSampler(_device, &shadowSamplerInfo, nullptr, &_shadowSampler);
+
+    create_environment_maps();
+
     _mainDeletionQueue.push_function([&](){
         vkDestroySampler(_device, _defaultSamplerNearest,nullptr);
         vkDestroySampler(_device, _defaultSamplerLinear,nullptr);
+        vkDestroySampler(_device, _environmentSampler, nullptr);
+        vkDestroySampler(_device, _shadowSampler, nullptr);
 
         destroy_image(_whiteImage);
-        destroy_image(_greyImage);
-        destroy_image(_blackImage);
         destroy_image(_errorCheckerboardImage);
+        destroy_image(_flatNormalImage);
+        destroy_image(_environmentImage);
+        destroy_image(_irradianceImage);
+        destroy_image(_prefilteredEnvironmentImage);
+        destroy_image(_brdfLutImage);
     });
 
-    testMeshes = loadGltfMeshes(this,"..\\..\\assets\\basicmesh.glb").value();
-
-    // //delete the rectangle data on engine shutdown
-    // _mainDeletionQueue.push_function([&](){
-    //     destroy_buffer(rectangle.indexBuffer);
-    //     destroy_buffer(rectangle.vertexBuffer);
-    // });
-
-    GLTFMetallic_Roughness::MaterialResources materialResources;
-    //default the material textures
-    materialResources.colorImage = _whiteImage;
-    materialResources.colorSampler = _defaultSamplerLinear;
-    materialResources.metalRoughImage = _whiteImage;
-    materialResources.metalRoughSampler = _defaultSamplerLinear;
-
-    //set the uniform buffer for the material data
-    AllocatedBuffer materialConstants = create_buffer(sizeof(GLTFMetallic_Roughness::MaterialConstants), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
-
-    //write the buffer
-    GLTFMetallic_Roughness::MaterialConstants* sceneUniformData = (GLTFMetallic_Roughness::MaterialConstants*)materialConstants.allocation->GetMappedData();
-    sceneUniformData->colorFactors = glm::vec4{1,1,1,1};
-    sceneUniformData->metal_rough_factors = glm::vec4{1,0.5,0,0};
-
-    _mainDeletionQueue.push_function([=, this]() {
-        destroy_buffer(materialConstants);
-    });
-
-    materialResources.dataBuffer = materialConstants.buffer;
-    materialResources.dataBufferOffset = 0;
-
-    defaultData = metalRoughMaterial.write_material(_device, MaterialPass::MainColor, materialResources, globalDescriptorAllocator);
-
-    for (auto& m : testMeshes) {
-        std::shared_ptr<MeshNode> newNode = std::make_shared<MeshNode>();
-        newNode->mesh = m;
-
-        newNode->localTransform = glm::mat4{ 1.f };
-        newNode->worldTransform = glm::mat4{ 1.f };
-
-        for (auto& s : newNode->mesh->surfaces) {
-            s.material = std::make_shared<GLTFMaterial>(defaultData);
-        }
-
-        loadedNodes[m->name] = std::move(newNode);
-    }
 }
 
 void VulkanEngine::resize_swapchain()
@@ -1209,8 +1326,15 @@ AllocatedImage VulkanEngine::create_image(VkExtent3D size, VkFormat format, VkIm
 }
 
 AllocatedImage VulkanEngine::create_image(void *data, VkExtent3D size, VkFormat format, VkImageUsageFlags usage, bool mipmapped) {
-    // 假设是 RGBA8: 4 通道 8 bit (1 byte)
     size_t data_size = size.width * size.height * size.depth * 4;
+    return create_image(data, data_size, size, format, usage, mipmapped);
+}
+
+AllocatedImage VulkanEngine::create_image(const void* data, size_t data_size, VkExtent3D size,
+                                          VkFormat format, VkImageUsageFlags usage, bool mipmapped) {
+    uint32_t mipLevels = mipmapped
+        ? static_cast<uint32_t>(std::floor(std::log2(std::max(size.width, size.height)))) + 1
+        : 1;
     AllocatedBuffer uploadbuffer = create_buffer(data_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
 
     memcpy(uploadbuffer.info.pMappedData, data, data_size);
@@ -1235,7 +1359,69 @@ AllocatedImage VulkanEngine::create_image(void *data, VkExtent3D size, VkFormat 
         vkCmdCopyBufferToImage(cmd, uploadbuffer.buffer, new_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
             &copyRegion);
 
-        vkutil::transition_image(cmd, new_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        if (mipLevels == 1) {
+            vkutil::transition_image(cmd, new_image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            return;
+        }
+
+        auto transitionMipRange = [&](uint32_t baseMip, uint32_t levelCount,
+                                      VkImageLayout oldLayout, VkImageLayout newLayout) {
+            VkImageMemoryBarrier2 barrier{ .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+            barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            barrier.dstStageMask = newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                ? VK_PIPELINE_STAGE_2_TRANSFER_BIT
+                : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            barrier.dstAccessMask = newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                ? VK_ACCESS_2_TRANSFER_READ_BIT
+                : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            barrier.oldLayout = oldLayout;
+            barrier.newLayout = newLayout;
+            barrier.image = new_image.image;
+            barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            barrier.subresourceRange.baseMipLevel = baseMip;
+            barrier.subresourceRange.levelCount = levelCount;
+            barrier.subresourceRange.baseArrayLayer = 0;
+            barrier.subresourceRange.layerCount = 1;
+
+            VkDependencyInfo dependency{ .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+            dependency.imageMemoryBarrierCount = 1;
+            dependency.pImageMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(cmd, &dependency);
+        };
+
+        int32_t mipWidth = static_cast<int32_t>(size.width);
+        int32_t mipHeight = static_cast<int32_t>(size.height);
+        for (uint32_t mip = 1; mip < mipLevels; ++mip) {
+            transitionMipRange(mip - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+            int32_t nextWidth = std::max(mipWidth / 2, 1);
+            int32_t nextHeight = std::max(mipHeight / 2, 1);
+            VkImageBlit2 blit{ .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2 };
+            blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip - 1, 0, 1 };
+            blit.srcOffsets[1] = { mipWidth, mipHeight, 1 };
+            blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1 };
+            blit.dstOffsets[1] = { nextWidth, nextHeight, 1 };
+
+            VkBlitImageInfo2 blitInfo{ .sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2 };
+            blitInfo.srcImage = new_image.image;
+            blitInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            blitInfo.dstImage = new_image.image;
+            blitInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            blitInfo.regionCount = 1;
+            blitInfo.pRegions = &blit;
+            blitInfo.filter = VK_FILTER_LINEAR;
+            vkCmdBlitImage2(cmd, &blitInfo);
+
+            mipWidth = nextWidth;
+            mipHeight = nextHeight;
+        }
+
+        transitionMipRange(0, mipLevels - 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transitionMipRange(mipLevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         });
 
@@ -1270,6 +1456,8 @@ void GLTFMetallic_Roughness::build_pipelines(VulkanEngine* engine) {
     layoutBuilder.add_binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     layoutBuilder.add_binding(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 	layoutBuilder.add_binding(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+	layoutBuilder.add_binding(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+	layoutBuilder.add_binding(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
     materialLayout = layoutBuilder.build(engine->_device, static_cast<VkShaderStageFlagBits>(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT));
 
@@ -1310,7 +1498,7 @@ void GLTFMetallic_Roughness::build_pipelines(VulkanEngine* engine) {
     opaquePipeline.pipeline = pipelineBuilder.build_pipeline(engine->_device);
 
 	// create the transparent variant
-	pipelineBuilder.enable_blending_additive();
+    pipelineBuilder.enable_blending_alphablend();
 
 	pipelineBuilder.enable_depthtest(false, VK_COMPARE_OP_GREATER_OR_EQUAL);
 
@@ -1344,6 +1532,8 @@ MaterialInstance GLTFMetallic_Roughness::write_material(VkDevice device, Materia
     writer.write_buffer(0, resources.dataBuffer, sizeof(MaterialConstants), resources.dataBufferOffset, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     writer.write_image(1, resources.colorImage.imageView, resources.colorSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     writer.write_image(2, resources.metalRoughImage.imageView, resources.metalRoughSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(3, resources.normalImage.imageView, resources.normalSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+    writer.write_image(4, resources.emissiveImage.imageView, resources.emissiveSampler, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
     writer.update_set(device, matData.materialSet);
 
@@ -1351,42 +1541,45 @@ MaterialInstance GLTFMetallic_Roughness::write_material(VkDevice device, Materia
 }
 
 void VulkanEngine::update_scene() {
-    mainCamera.update();
+    mainCamera.update(ImGui::GetIO().DeltaTime);
     glm::mat4 view = mainCamera.getViewMatrix();
-    glm::mat4 projection = glm::perspective(glm::radians(70.f), (float)_windowExtent.width / (float)_windowExtent.height, 10000.f, 0.1f);
+    float renderWidth = glm::max(
+        static_cast<float>(std::min(_swapchainExtent.width, _drawImage.imageExtent.width)) * renderScale, 1.f);
+    float renderHeight = glm::max(
+        static_cast<float>(std::min(_swapchainExtent.height, _drawImage.imageExtent.height)) * renderScale, 1.f);
+    glm::mat4 projection = glm::perspective(glm::radians(70.f), renderWidth / renderHeight, 10000.f, 0.1f);
     projection[1][1] *= -1;
-    sceneData.view = view;
-    sceneData.proj = projection;
+
+    auto halton = [](uint32_t index, uint32_t base) {
+        float result = 0.f;
+        float fraction = 1.f;
+        while (index > 0) {
+            fraction /= static_cast<float>(base);
+            result += fraction * static_cast<float>(index % base);
+            index /= base;
+        }
+        return result;
+    };
+    if (taaEnabled) {
+        uint32_t jitterIndex = static_cast<uint32_t>(_frameNumber % 8) + 1;
+        glm::vec2 jitter{ halton(jitterIndex, 2) - 0.5f, halton(jitterIndex, 3) - 0.5f };
+        projection[2][0] += 2.f * jitter.x / renderWidth;
+        projection[2][1] += 2.f * jitter.y / renderHeight;
+    }
     sceneData.viewproj = projection * view;
 
     mainDrawContext.OpaqueSurfaces.clear();
     mainDrawContext.TransparentSurfaces.clear();
 
-    // loadedNodes["Suzanne"]->Draw(glm::mat4{1.f}, mainDrawContext);
-
-    loadedScenes["structure"]->Draw(glm::mat4{1.f}, mainDrawContext);
-
-    // sceneData.view = glm::translate(glm::vec3{ 0,0,-5 });
-    // camera projection
-    // sceneData.proj = glm::perspective(glm::radians(70.f), (float)_windowExtent.width / (float)_windowExtent.height, 10000.f, 0.1f);
-
-    // invert the Y direction on projection matrix so that we are more similar
-    // to opengl and gltf axis
-    // sceneData.proj[1][1] *= -1;
-    // sceneData.viewproj = sceneData.proj * sceneData.view;
+    loadedScenes["sponza"]->Draw(glm::mat4{1.f}, mainDrawContext);
 
     //some default lighting parameters
-    sceneData.ambientColor = glm::vec4(.1f);
-    sceneData.sunlightColor = glm::vec4(1.f);
+    sceneData.cameraPosition = glm::vec4(mainCamera.position, 1.f);
+    sceneData.sunlightColor = glm::vec4(1.f, 0.96f, 0.9f, sunIntensity);
     sceneData.sunlightDirection = glm::vec4(0,1,0.5,1.f);
+    sceneData.renderParams = glm::vec4(iblStrength, shadowBias, normalStrength, static_cast<float>(debugView));
+    sceneData.materialParams = glm::vec4(emissiveStrength, 0.f, 0.f, 0.f);
 
-    for (int x = -3; x < 3; x++) {
-
-        glm::mat4 scale = glm::scale(glm::vec3{0.2});
-        glm::mat4 translation =  glm::translate(glm::vec3{x, 1, 0});
-
-        loadedNodes["Cube"]->Draw(translation * scale, mainDrawContext);
-    }
 }
 
 void MeshNode::Draw(const glm::mat4& topMatrix, DrawContext& ctx) {

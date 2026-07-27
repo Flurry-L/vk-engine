@@ -15,11 +15,13 @@ public:
     float pitch { 0.f };
     // horizontal rotation
     float yaw { 0.f };
+    float moveSpeed { 3.f };
+    bool _lookActive { false };
 
     glm::mat4 getViewMatrix();
     glm::mat4 getRotationMatrix();
 
-    void processSDLEvent(SDL_Event& e);
+    void processSDLEvent(SDL_Event& e, bool uiWantsMouse, bool uiWantsKeyboard);
 
-    void update();
+    void update(float deltaTime);
 };

@@ -45,13 +45,14 @@ struct AllocatedBuffer {
 };
 
 struct Vertex {
-
     glm::vec3 position;
     float uv_x;
     glm::vec3 normal;
     float uv_y;
     glm::vec4 color;
 };
+
+static_assert(sizeof(Vertex) == 48);
 
 // holds the resources needed for a mesh
 struct GPUMeshBuffers {
@@ -70,8 +71,7 @@ struct GPUDrawPushConstants {
 
 enum class MaterialPass :uint8_t {
     MainColor,
-    Transparent,
-    Other
+    Transparent
 };
 
 struct MaterialPipeline {

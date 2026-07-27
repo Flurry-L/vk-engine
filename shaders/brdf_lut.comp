@@ -1,0 +1,52 @@
+#version 450
+
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D environmentMap;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D outputImage;
+
+layout(push_constant) uniform IblPushConstants {
+    uint width;
+    uint height;
+    uint sampleCount;
+    float roughness;
+} params;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(params.width) || pixel.y >= int(params.height)) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(params.width, params.height);
+    float normalView = max(uv.x, 0.0001);
+    float roughness = uv.y;
+    vec3 normal = vec3(0.0, 0.0, 1.0);
+    vec3 viewDirection = vec3(sqrt(max(1.0 - normalView * normalView, 0.0)), 0.0, normalView);
+    float scale = 0.0;
+    float bias = 0.0;
+
+    for (uint i = 0; i < params.sampleCount; ++i) {
+        vec2 xi = hammersley(i, params.sampleCount);
+        vec3 halfway = importanceSampleGgx(xi, normal, max(roughness, 0.001));
+        vec3 lightDirection = normalize(2.0 * dot(viewDirection, halfway) * halfway - viewDirection);
+        float normalLight = max(lightDirection.z, 0.0);
+        float normalHalfway = max(halfway.z, 0.0);
+        float viewHalfway = max(dot(viewDirection, halfway), 0.0);
+        if (normalLight <= 0.0) {
+            continue;
+        }
+
+        float geometry = geometrySmithIbl(normalView, normalLight, roughness);
+        float visibility = geometry * viewHalfway / max(normalHalfway * normalView, 0.0001);
+        float fresnel = pow(1.0 - viewHalfway, 5.0);
+        scale += (1.0 - fresnel) * visibility;
+        bias += fresnel * visibility;
+    }
+
+    vec2 integrated = vec2(scale, bias) / float(params.sampleCount);
+    imageStore(outputImage, pixel, vec4(integrated, 0.0, 1.0));
+}

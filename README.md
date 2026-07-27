@@ -1,6 +1,6 @@
 # Vulkan PBR 渲染引擎
 
-基于 [vkguide.dev](https://vkguide.dev) 教程构建的 Vulkan 1.3 实时渲染引擎，实现了从底层初始化到 GLTF 场景加载的完整渲染管线。支持 PBR Metallic-Roughness 材质模型、层次化场景树、计算着色器背景、ImGui 调试界面等特性。
+基于 [vkguide.dev](https://vkguide.dev) 教程构建的 Vulkan 1.3 实时渲染引擎，实现了从底层初始化到 GLTF 场景加载的完整渲染管线。支持 glTF Metallic-Roughness 材质、方向光阴影、Split-Sum IBL、TAA、Bloom 和 ImGui 调试界面。
 
 ## 技术栈
 
@@ -15,6 +15,16 @@
 | 调试 UI | Dear ImGui (Vulkan + SDL2 backend) |
 | 构建系统 | CMake + glslangValidator (SPIR-V 编译) |
 | C++ 标准 | C++20 |
+
+## 渲染算法
+
+- 材质使用 glTF Metallic-Roughness 工作流。直接光照采用 Cook-Torrance BRDF，其中包含 GGX 法线分布、Smith 几何遮蔽和 Schlick Fresnel。
+- 材质支持基础颜色、金属度粗糙度、法线和 emissive 贴图，并支持 glTF Alpha Mask。基础颜色与 emissive 使用 sRGB 图像格式，数据贴图使用 UNORM；模型缺少贴图时使用默认纹理。
+- 方向光先渲染一张 2048 x 2048 深度图，主渲染阶段使用 3 x 3 PCF 计算软化后的阴影可见度。
+- Split-Sum IBL 使用真实 HDR 经纬度环境图。初始化阶段通过计算着色器生成余弦加权漫反射图、GGX 预过滤环境图的粗糙度 mip 链和二维 BRDF LUT；运行时按材质粗糙度选择 mip，并用 Fresnel 与 LUT 组合镜面反射。
+- TAA 根据当前深度重建世界坐标，再投影到上一帧。历史颜色经过 3 x 3 邻域限制后与当前帧混合。当前实现只补偿相机运动，没有物体运动向量。
+- 后处理包含亮度阈值 Bloom、曝光、ACES 近似曲线和精确 sRGB 传递函数。程序读取交换链实际格式，仅在 UNORM 输出时手动执行线性到 sRGB 转换。
+- ImGui 可以切换最终画面、基础颜色、法线、金属度、粗糙度、直接光、合成 IBL、漫反射 IBL、镜面 IBL、阴影可见度和 emissive，并调节阴影、TAA、曝光和 Bloom 参数。
 
 ## 项目结构
 
@@ -33,10 +43,16 @@
 ├── shaders/
 │   ├── input_structures.glsl   # 共享 Uniform/Sampler 布局声明
 │   ├── mesh.vert               # PBR 网格顶点着色器（Buffer Reference + Push Constants）
-│   ├── mesh.frag               # PBR 网格片段着色器（Blinn-Phong 光照）
-│   ├── gradient_color.comp     # 渐变背景计算着色器
-│   └── sky.comp                # 天空背景计算着色器
-├── assets/                     # GLTF 模型资源（structure.glb, basicmesh.glb）
+│   ├── mesh.frag               # Cook-Torrance PBR、IBL、PCF 阴影和调试视图
+│   ├── ibl_common.glsl         # Hammersley、GGX 重要性采样和经纬度方向转换
+│   ├── irradiance.comp         # 余弦加权漫反射环境积分
+│   ├── prefilter_env.comp      # GGX 预过滤环境 mip 链
+│   ├── brdf_lut.comp           # Split-Sum BRDF 积分查找表
+│   ├── shadow.vert             # 方向光阴影深度通道
+│   ├── shadow.frag             # Alpha Mask 阴影裁剪
+│   ├── taa.comp                # 时间抗锯齿
+│   └── tonemap.comp            # Bloom、曝光和 ACES 色调映射
+├── assets/                     # Sponza、HDR 环境图及各自许可证
 └── third_party/                # SDL2, GLM, VMA, fastgltf, fmt, imgui, vkbootstrap
 ```
 
@@ -51,9 +67,10 @@ init()
  ├─ init_commands()         每帧 CommandPool/Buffer + Immediate Submit 专用 Pool
  ├─ init_sync_structures()  每帧 Fence + Swapchain/Render Semaphore
  ├─ init_descriptors()      全局/每帧 Descriptor Pool + 三种 SetLayout
- ├─ init_pipelines()        计算管线（背景）+ PBR 图形管线（Opaque/Transparent）
+ ├─ init_pipelines()        PBR、阴影、后处理和 IBL 预计算管线
  ├─ init_imgui()            ImGui Vulkan Backend（Dynamic Rendering）
- └─ init_default_data()     默认纹理/采样器 + GLTF 加载 + 默认材质实例
+ └─ init_default_data()     默认纹理、HDR 加载、IBL 预计算和采样器
+    loadGltf()              纹理、材质、网格和场景树加载
 ```
 
 ### 2. Material — Mesh — RenderObject 三层架构
@@ -84,7 +101,7 @@ MeshAsset (网格资产层)              RenderObject (渲染对象层)
 
 **设计要点：**
 - **MaterialPipeline** 仅存储 `VkPipeline` 和 `VkPipelineLayout`，生命周期由 `GLTFMetallic_Roughness` 统一管理，不由单个材质负责销毁——因为材质实例数量可能很多，在每个实例上做引用计数开销不合理。
-- **MaterialInstance** 持有指向 Pipeline 的裸指针和自身的 `VkDescriptorSet`（包含 Uniform Buffer、颜色贴图、金属度-粗糙度贴图）。按 `MaterialPass`（Opaque / Transparent）区分渲染通道。
+- **MaterialInstance** 持有指向 Pipeline 的裸指针和自身的 `VkDescriptorSet`，其中包含 Uniform Buffer、基础颜色、金属度粗糙度、法线和 emissive 贴图。它按 `MaterialPass` 区分不透明和透明通道。
 - **RenderObject** 是每帧临时生成的绘制命令数据包，将几何数据（index/vertex）、材质、变换矩阵打包在一起，集中存入 `DrawContext` 以便批量绘制。
 
 ### 3. 层次化场景树
@@ -177,49 +194,29 @@ DescriptorLayoutBuilder         DescriptorAllocatorGrowable        DescriptorWri
                                └──────────────────────────┘
 ```
 
-三种 DescriptorSetLayout：
+主要的 DescriptorSetLayout 如下：
 
 | Layout | Binding | 类型 | 用途 |
 |--------|---------|------|------|
-| `drawImageDescriptorLayout` | 0: STORAGE_IMAGE | Compute | 背景计算着色器写入 drawImage |
-| `gpuSceneDataDescriptorLayout` | 0: UNIFORM_BUFFER | Vert+Frag | 场景全局数据 (VP矩阵、光照) |
-| `materialLayout` | 0: UNIFORM_BUFFER, 1: IMAGE_SAMPLER, 2: IMAGE_SAMPLER | Vert+Frag | 材质常量 + 颜色贴图 + 金属度粗糙度贴图 |
+| `gpuSceneDataDescriptorLayout` | 0: UNIFORM_BUFFER, 1-4: IMAGE_SAMPLER | Vert+Frag | 场景矩阵、灯光、预过滤环境图、irradiance、阴影图和 BRDF LUT |
+| `materialLayout` | 0: UNIFORM_BUFFER, 1-4: IMAGE_SAMPLER | Vert+Frag | 材质常量、基础颜色、金属度粗糙度、法线和 emissive 贴图 |
+| `shadowSceneDescriptorLayout` | 0: UNIFORM_BUFFER | Vertex | 方向光观察投影矩阵 |
+| `taaDescriptorLayout` | 0-2: IMAGE_SAMPLER, 3: STORAGE_IMAGE, 4: UNIFORM_BUFFER | Compute | 当前颜色、深度、历史颜色、输出图像和 TAA 参数 |
+| `toneMapDescriptorLayout` | 0: IMAGE_SAMPLER, 1: STORAGE_IMAGE, 2: UNIFORM_BUFFER | Compute | HDR 输入、最终输出和后处理参数 |
+| `iblDescriptorLayout` | 0: IMAGE_SAMPLER, 1: STORAGE_IMAGE | Compute | HDR 输入与 IBL 预计算目标图像 |
 
 全局资源使用全局 `DescriptorAllocatorGrowable`；每帧临时资源（如场景 Uniform Buffer）使用 `FrameData._frameDescriptors`，每帧 `clear_pools()` 重置后重新分配。
 
 ### 7. 渲染循环
 
-```
-draw() 每帧执行：
- ├─ update_scene()
- │   ├─ 更新相机 → 计算 View/Projection 矩阵
- │   ├─ 清空 DrawContext
- │   └─ 对场景树调用 Draw() → 填充 OpaqueSurfaces / TransparentSurfaces
- │
- ├─ vkWaitForFences (等待本帧 GPU 完成)
- ├─ 帧级 DeletionQueue.flush() + frameDescriptors.clear_pools()
- ├─ vkResetFences
- ├─ vkAcquireNextImageKHR (获取交换链图像索引, swapchainSemaphore 同步)
- │
- ├─ 录制 Command Buffer：
- │   ├─ transition drawImage → GENERAL
- │   ├─ draw_background()：Compute Dispatch (天空/渐变)
- │   ├─ transition drawImage → COLOR_ATTACHMENT, depthImage → DEPTH_ATTACHMENT
- │   ├─ draw_geometry()：
- │   │   ├─ 创建帧级 Uniform Buffer → 写入 GPUSceneData → 绑定描述符集
- │   │   ├─ vkCmdBeginRendering (Dynamic Rendering, 无 RenderPass)
- │   │   ├─ 遍历 OpaqueSurfaces → 绑定管线/描述符/IndexBuffer → PushConstants → DrawIndexed
- │   │   ├─ 遍历 TransparentSurfaces → 同上
- │   │   └─ vkCmdEndRendering
- │   ├─ transition drawImage → TRANSFER_SRC, swapchainImage → TRANSFER_DST
- │   ├─ vkCmdBlitImage2 (drawImage 拉伸复制到 swapchainImage)
- │   ├─ transition swapchainImage → COLOR_ATTACHMENT
- │   ├─ draw_imgui()
- │   └─ transition swapchainImage → PRESENT_SRC
- │
- ├─ vkQueueSubmit2 (renderFence 同步, swapchainSemaphore 等待, renderSemaphore 信号)
- └─ vkQueuePresentKHR (renderSemaphore 等待)
-```
+每帧按以下顺序执行：
+
+1. 更新相机和场景树，生成不透明与透明物体的绘制列表。
+2. 等待当前帧槽位的 Fence，获取交换链图像。获取成功后才重置 Fence。
+3. 从方向光视角绘制不透明物体，生成阴影深度图。
+4. 主图形通道清除颜色附件，绘制 PBR 材质并采样阴影图和环境贴图。
+5. TAA 可选地写入历史图像。色调映射通道计算 Bloom、曝光和 ACES，并按交换链格式处理线性到 sRGB 的转换，最后输出图像。
+6. 最终图像复制到交换链，ImGui 在交换链图像上绘制，然后提交并呈现。
 
 **同步策略：**
 
@@ -275,12 +272,12 @@ cmake --build build --config Release
 # SPIR-V 着色器编译
 cmake --build build --target Shaders
 
-# 运行（确保 assets/ 中有 structure.glb）
+# 运行，默认加载 assets/sponza.glb
 ./bin/engine
 ```
 
 ## 控制
 
-- **WASD** — 相机移动
-- **鼠标右键拖动** — 相机旋转
-- **ImGui 面板** — 调节渲染缩放、切换背景效果、修改着色器参数
+- 使用 `WASD` 移动相机。
+- 在场景区域按住鼠标右键并拖动可以旋转相机。
+- 使用 ImGui 面板调节渲染缩放、光照、阴影、TAA 和后处理参数。
