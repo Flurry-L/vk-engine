@@ -7,7 +7,6 @@ layout(set = 0, binding = 0) uniform ShadowSceneData {
 } shadowData;
 
 layout(location = 0) out vec2 outUV;
-layout(location = 1) out float outVertexAlpha;
 
 struct Vertex {
     vec3 position;
@@ -15,7 +14,6 @@ struct Vertex {
     vec3 normal;
     float uv_y;
     vec4 color;
-    vec4 tangent;
 };
 
 layout(buffer_reference, std430) readonly buffer VertexBuffer {
@@ -32,5 +30,4 @@ void main() {
     gl_Position = shadowData.lightViewProjection * PushConstants.render_matrix
         * vec4(vertex.position, 1.0);
     outUV = vec2(vertex.uv_x, vertex.uv_y);
-    outVertexAlpha = vertex.color.a;
 }

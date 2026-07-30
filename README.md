@@ -1,339 +1,283 @@
-# VkRenderer
+# Vulkan PBR 渲染引擎
 
-VkRenderer 是一个用于学习、演示和面试讨论的小型桌面 Vulkan Forward Renderer。它以
-Vulkan 1.2 为基线，通过 `VK_KHR_dynamic_rendering` 和
-`VK_KHR_synchronization2` 使用现代 Vulkan 接口，并把平台差异限制在 SDL、Vulkan
-loader 和少量函数分发代码中。
+基于 [vkguide.dev](https://vkguide.dev) 教程构建的 Vulkan 1.3 实时渲染引擎，实现了从底层初始化到 GLTF 场景加载的完整渲染管线。支持 glTF Metallic-Roughness 材质、方向光阴影、Split-Sum IBL、TAA、Bloom 和 ImGui 调试界面。
 
-项目的目标不是堆叠尽可能多的效果，而是保留一条能够读懂、验证并解释清楚的渲染路径：
-glTF metallic-roughness 直接光 PBR、稳定的三级方向光级联阴影、CPU AABB 视锥剔除、
-RSM 注入的 LPV 动态漫反射 GI、硬件 MSAA，以及一组紧凑的 HDR 后处理。
+## 技术栈
 
-渲染原理、公式、数据流和实现边界见
-[docs/rendering.md](docs/rendering.md)。
+| 类别 | 技术 |
+|------|------|
+| 图形 API | Vulkan 1.3（Dynamic Rendering, Synchronization2, Buffer Device Address） |
+| 窗口系统 | SDL2 |
+| 内存分配 | Vulkan Memory Allocator (VMA) |
+| 场景格式 | glTF 2.0（通过 fastgltf 解析） |
+| 数学库 | GLM |
+| 图像解码 | stb_image |
+| 调试 UI | Dear ImGui (Vulkan + SDL2 backend) |
+| 构建系统 | CMake + glslangValidator (SPIR-V 编译) |
+| C++ 标准 | C++20 |
 
-## 当前功能
+## 渲染算法
 
-- Vulkan 1.2，显式要求 `VK_KHR_dynamic_rendering`、
-  `VK_KHR_synchronization2` 和 buffer device address。
-- Windows、Linux 和 macOS/MoltenVK 共用同一条渲染路径；窗口和 surface 由 SDL2
-  创建。
-- glTF metallic-roughness Forward PBR：
-  - Cook-Torrance BRDF、GGX NDF、Smith visibility、Schlick Fresnel；
-  - base color、metallic-roughness、normal、emissive、`COLOR_0` 和 glTF
-    tangent handedness；
-  - 正确区分 sRGB 颜色贴图与线性数据贴图；
-  - `OPAQUE`、`MASK`、`BLEND` 和 `doubleSided` 材质分支。
-- 稳定的三级 Cascaded Shadow Maps：
-  - practical split；
-  - 固定光空间基底、包围球方形范围、范围量化和 texel snapping；
-  - 级联重叠与边界 cross-fade；
-  - 3×3 PCF 和按每级 world-units-per-texel 缩放的 receiver offset。
-- 动态一次漫反射 GI：
-  - 512×512 Reflective Shadow Map 输出 depth、normal 和 diffuse flux；
-  - 把 RSM surfel 注入 32³ RGB L1 SH Light Propagation Volume，同时生成
-    Geometry Volume；
-  - 方向光 RSM 的 diffuse source 保留 `(1 - metallic)`，不额外乘 `NdotL`；注入
-    使用 `flux * CosineLobe(N) / pi`；
-  - 用整数定点 atomic sum + sample count 对同一体素求确定性平均；radiance 不按
-    RSM texel area 加权，Geometry Volume 则独立累加 projected area/cell area；
-  - 以成熟的 face/side stencil ping-pong 传播；Forward 对八个相邻体素做三线性
-    采样，用 `CosineLobe(-N)` 把 incident-radiance SH 积分为 irradiance，再通过接收
-    材质的 `albedo / pi` 加入 diffuse lobe。
-- CPU 端 primitive AABB 剔除：
-  - 主相机 Vulkan 视锥；
-  - 每个 shadow cascade 的光源视锥。
-- Vulkan fixed-function MSAA：
-  - 自动选择设备共同支持的 4× 或 2×；
-  - 多采样 HDR color/depth attachment；
-  - Dynamic Rendering 的 `VK_RESOLVE_MODE_AVERAGE_BIT` attachment resolve。
-- 可选 FXAA，以及 RGBA16F HDR、曝光、Narkowicz ACES-style rational
-  approximation 和半分辨率 separable Gaussian bloom。
-- ImGui 参数面板、剔除统计、draw 统计和材质/直接光/间接光/阴影级联调试视图。
-- Reversed-Z、HiDPI、窗口 resize、render scale，以及可安装的资源目录布局。
+- 材质使用 glTF Metallic-Roughness 工作流。直接光照采用 Cook-Torrance BRDF，其中包含 GGX 法线分布、Smith 几何遮蔽和 Schlick Fresnel。
+- 材质支持基础颜色、金属度粗糙度、法线和 emissive 贴图，并支持 glTF Alpha Mask。基础颜色与 emissive 使用 sRGB 图像格式，数据贴图使用 UNORM；模型缺少贴图时使用默认纹理。
+- 方向光先渲染一张 2048 x 2048 深度图，主渲染阶段使用 3 x 3 PCF 计算软化后的阴影可见度。
+- Split-Sum IBL 使用真实 HDR 经纬度环境图。初始化阶段通过计算着色器生成余弦加权漫反射图、GGX 预过滤环境图的粗糙度 mip 链和二维 BRDF LUT；运行时按材质粗糙度选择 mip，并用 Fresnel 与 LUT 组合镜面反射。
+- TAA 根据当前深度重建世界坐标，再投影到上一帧。历史颜色经过 3 x 3 邻域限制后与当前帧混合。当前实现只补偿相机运动，没有物体运动向量。
+- 后处理包含亮度阈值 Bloom、曝光、ACES 近似曲线和精确 sRGB 传递函数。程序读取交换链实际格式，仅在 UNORM 输出时手动执行线性到 sRGB 转换。
+- ImGui 可以切换最终画面、基础颜色、法线、金属度、粗糙度、直接光、合成 IBL、漫反射 IBL、镜面 IBL、阴影可见度和 emissive，并调节阴影、TAA、曝光和 Bloom 参数。
 
-## 算法取舍
+## 项目结构
 
-这组功能按“能形成一条完整帧、能独立验证、面试时能解释职责边界”选择：
-
-| 保留项 | 保留原因 |
-|---|---|
-| Forward metallic-roughness PBR | 覆盖材质、颜色空间和 microfacet BRDF |
-| 稳定三级 CSM + PCF | 覆盖多 pass、深度、级联稳定化和阴影采样 |
-| RSM + LPV + Geometry Volume | 不依赖预烘焙素材，覆盖动态 diffuse GI、SH、GPU atomic 与 compute ping-pong |
-| CPU primitive AABB 视锥剔除 | 实现短、结果保守，并能讲清 CPU 粗剔除与 GPU triangle clipping 的分工 |
-| Fixed-function MSAA + 可选 FXAA | 无跨帧历史，容易对比并验证 Vulkan attachment resolve |
-| HDR + Bloom + tone mapping | 形成正确的线性 HDR 到显示输出链路 |
-
-TAA、FSR/TSR、时空复用和遮挡剔除不在当前范围。它们需要额外的 motion vector、
-history validity、disocclusion、场景数据结构或 GPU-driven visibility；在这个项目里
-继续堆叠会让验证成本超过简历价值。
-
-## 管线概览
-
-```mermaid
-flowchart LR
-    Scene["glTF 场景与相机"] --> Cull["CPU 主相机 AABB 剔除"]
-    Scene --> CSM["3 个 shadow cascade<br/>逐级 AABB 剔除与深度绘制"]
-    Scene --> RSM["可选 512×512 RSM<br/>depth / normal / diffuse flux"]
-    RSM --> Inject["定点整数 atomic 注入<br/>32³ LPV + Geometry Volume"]
-    Inject --> Propagate["face/side compute 传播<br/>累积第 1..N 轮"]
-    Cull --> AA{"硬件 MSAA 可用且开启？"}
-    CSM --> Forward1["1× Forward PBR"]
-    CSM --> ForwardN["2×/4× Forward PBR"]
-    Propagate --> Forward1
-    Propagate --> ForwardN
-    AA -->|"否"| Forward1
-    AA -->|"是"| ForwardN
-    Forward1 --> HDRColor["单采样 RGBA16F HDR"]
-    ForwardN --> Resolve["Fixed-function<br/>attachment resolve"]
-    Resolve --> HDRColor
-
-    HDRColor --> Bloom["Bright-pass + 1/2 分辨率<br/>水平/垂直 Gaussian"]
-    HDRColor --> Tone["Bloom 合成 + 曝光 + ACES"]
-    Bloom --> Tone
-    Tone --> FXAA["可选 FXAA / 输出编码"]
-    FXAA --> Scale["Blit 到 swapchain 尺寸"]
-    Scale --> UI["ImGui"]
-    UI --> Present["Present"]
+```
+├── CMakeLists.txt              # 根构建脚本，含 GLSL→SPIR-V 编译规则
+├── src/
+│   ├── vk_engine.h/cpp         # 引擎核心：初始化、渲染循环、资源管理
+│   ├── vk_types.h              # 基础类型：AllocatedImage/Buffer、Vertex、材质、场景节点
+│   ├── vk_loader.h/cpp         # GLTF 场景加载器（Visitor 模式解析）
+│   ├── vk_descriptors.h/cpp    # 描述符集布局构建、可增长池分配器、DescriptorWriter
+│   ├── vk_pipelines.h/cpp      # 图形管线 Builder 模式封装、着色器模块加载
+│   ├── vk_images.h/cpp         # 图像布局转换、Blit 复制工具
+│   ├── vk_initializers.h/cpp   # Vulkan 结构体创建辅助函数集
+│   ├── camera.h/cpp            # FPS 风格相机（键鼠控制、View 矩阵生成）
+│   └── main.cpp                # 入口点
+├── shaders/
+│   ├── input_structures.glsl   # 共享 Uniform/Sampler 布局声明
+│   ├── mesh.vert               # PBR 网格顶点着色器（Buffer Reference + Push Constants）
+│   ├── mesh.frag               # Cook-Torrance PBR、IBL、PCF 阴影和调试视图
+│   ├── ibl_common.glsl         # Hammersley、GGX 重要性采样和经纬度方向转换
+│   ├── irradiance.comp         # 余弦加权漫反射环境积分
+│   ├── prefilter_env.comp      # GGX 预过滤环境 mip 链
+│   ├── brdf_lut.comp           # Split-Sum BRDF 积分查找表
+│   ├── shadow.vert             # 方向光阴影深度通道
+│   ├── shadow.frag             # Alpha Mask 阴影裁剪
+│   ├── taa.comp                # 时间抗锯齿
+│   └── tonemap.comp            # Bloom、曝光和 ACES 色调映射
+├── assets/                     # Sponza、HDR 环境图及各自许可证
+└── third_party/                # SDL2, GLM, VMA, fastgltf, fmt, imgui, vkbootstrap
 ```
 
-每帧按“更新场景 → 阴影 → 可选 RSM/LPV → Forward → 后处理 → ImGui → Present”的
-顺序录入同一个 graphics command buffer。
+## 架构设计
 
-## 能力边界
+### 1. 引擎初始化管线
 
-这部分是项目可信度的重要组成，而不是待隐藏的缺点：
+```
+init()
+ ├─ init_vulkan()           创建 Instance → Validation Layer → Surface → 物理/逻辑设备 → Queue → VMA
+ ├─ init_swapchain()        创建交换链 + 高精度 DrawImage (R16G16B16A16_SFLOAT) + DepthImage
+ ├─ init_commands()         每帧 CommandPool/Buffer + Immediate Submit 专用 Pool
+ ├─ init_sync_structures()  每帧 Fence + Swapchain/Render Semaphore
+ ├─ init_descriptors()      全局/每帧 Descriptor Pool + 三种 SetLayout
+ ├─ init_pipelines()        PBR、阴影、后处理和 IBL 预计算管线
+ ├─ init_imgui()            ImGui Vulkan Backend（Dynamic Rendering）
+ └─ init_default_data()     默认纹理、HDR 加载、IBL 预计算和采样器
+    loadGltf()              纹理、材质、网格和场景树加载
+```
 
-- **光源仍只有一个方向光。** Forward 主 pass 计算其直接光，RSM/LPV 从被它直接照亮
-  的表面生成动态一次漫反射间接光；项目没有 sky/environment light、point light 或
-  spot light。
-- **LPV 不是完整路径追踪。** 传播轮数控制同一批一次反射能量在体素中的传播距离，
-  不代表发生了多次材质表面反弹；当前没有间接镜面。32³ 低频体积和近似 Geometry
-  Volume 会使薄墙、细小遮挡附近出现漏光。默认 Sponza 的单个 scene-fitted LPV cell
-  约为 0.992 m；默认传播 16 轮，最大传播距离约为 15.9 m。
-- **封闭室内仍可能偏暗。** 当前只有一个 scene-fitted LPV、一个方向光和一次 diffuse
-  bounce，没有 sky/environment 或 local light。如果 RSM 中缺少能把能量带入室内的
-  直接受光表面，深处偏暗是输入光源和一次反弹的能力边界，不等于传播过程丢失能量。
-- **glTF 支持是面向示例场景的子集。** 当前不是完整 glTF 2.0 renderer；没有 skin、
-  morph target、动画、occlusion texture、texture transform、完整扩展覆盖或任意
-  primitive topology。normal-mapped primitive 必须提供资产自己的 `TANGENT`。
-- **剔除粒度是 CPU primitive AABB。** 与视锥相交的盒子会被保守保留；三角形跨越
-  clip plane 时由 Vulkan 固定功能 clipper 正确裁剪，不需要 CPU 手工切三角形。
-- **MSAA 只改善几何 coverage 边缘。** 它不解决纹理、高光或阴影采样造成的所有
-  aliasing；FXAA 是独立的最终图像空间滤波，可单独或同时开启。
-- **阴影只覆盖一个方向光。** 没有点光/聚光灯 shadow atlas，也没有任意数量动态光源
-  的 clustered/forward+ 路径。
-- **透明仍是传统排序与 alpha blending。** 相交透明表面和复杂透明层次不保证得到
-  顺序无关的结果。
-- 当前目标是 Windows、Linux 和 macOS 桌面端，不包含 Android、iOS 或浏览器后端。
+### 2. Material — Mesh — RenderObject 三层架构
 
-## 平台状态
+本引擎将渲染数据解耦为三个层次：
 
-| 平台 | Vulkan 实现 | 当前状态 |
-|---|---|---|
-| macOS | MoltenVK | Apple Silicon 已实机运行和 Validation 验证 |
-| Windows 10/11 | GPU 驱动提供的 Vulkan | 构建与 SDL/Vulkan 路径已配置，本仓库当前版本尚未在 Windows 实机复验 |
-| Linux X11/Wayland | Mesa 或厂商驱动 | 构建与 SDL/Vulkan 路径已配置，本仓库当前版本尚未在 Linux 实机复验 |
+```
+MaterialPipeline (管线层)           MaterialInstance (材质实例层)
+┌──────────────────────┐          ┌────────────────────────────┐
+│ VkPipeline pipeline  │◄─────────│ MaterialPipeline* pipeline │
+│ VkPipelineLayout     │          │ VkDescriptorSet materialSet│
+└──────────────────────┘          │ MaterialPass passType      │
+ 多个 MaterialInstance 可           └────────────────────────────┘
+ 共享同一条 Pipeline                         ▲
+                                            │ 引用
+MeshAsset (网格资产层)              RenderObject (渲染对象层)
+┌─────────────────────────┐      ┌────────────────────────────────┐
+│ string name             │      │ uint32_t indexCount, firstIndex│
+│ vector<GeoSurface>      │─────►│ VkBuffer indexBuffer           │
+│   └ startIndex, count   │      │ MaterialInstance* material     │
+│   └ shared_ptr<Material>│      │ mat4 transform                 │
+│ GPUMeshBuffers          │─────►│ VkDeviceAddress vertexBuffer   │
+│   └ indexBuffer         │      └────────────────────────────────┘
+│   └ vertexBuffer        │       每帧由 MeshNode::Draw() 生成
+│   └ vertexBufferAddress │
+└─────────────────────────┘
+```
 
-“跨平台”在这里表示代码和构建系统按三个桌面平台设计；不能把上表后两项写成已经完成
-实机兼容性认证。
+**设计要点：**
+- **MaterialPipeline** 仅存储 `VkPipeline` 和 `VkPipelineLayout`，生命周期由 `GLTFMetallic_Roughness` 统一管理，不由单个材质负责销毁——因为材质实例数量可能很多，在每个实例上做引用计数开销不合理。
+- **MaterialInstance** 持有指向 Pipeline 的裸指针和自身的 `VkDescriptorSet`，其中包含 Uniform Buffer、基础颜色、金属度粗糙度、法线和 emissive 贴图。它按 `MaterialPass` 区分不透明和透明通道。
+- **RenderObject** 是每帧临时生成的绘制命令数据包，将几何数据（index/vertex）、材质、变换矩阵打包在一起，集中存入 `DrawContext` 以便批量绘制。
 
-## 构建要求
+### 3. 层次化场景树
 
-通用要求：
+```
+IRenderable (纯虚基类)
+ └── Node (场景节点)
+      ├── weak_ptr<Node> parent        // 弱引用避免循环依赖
+      ├── vector<shared_ptr<Node>> children
+      ├── localTransform / worldTransform
+      ├── refreshTransform(parentMatrix)  // 自顶向下递归传播变换
+      └── virtual Draw(topMatrix, ctx)    // 递归遍历所有子节点
+           └── MeshNode : Node
+                ├── shared_ptr<MeshAsset> mesh
+                └── Draw() 重写：
+                     1. nodeMatrix = topMatrix × worldTransform
+                     2. 将 mesh 的每个 surface 封装为 RenderObject 加入 DrawContext
+                     3. 调用 Node::Draw() 继续递归子节点
+```
 
-- CMake 3.20+
-- 支持 C++20 的编译器
-- Vulkan 1.2 headers 和 loader
-- `glslangValidator`，由构建系统把 GLSL 编译为 SPIR-V
-- 支持 Vulkan 1.2、buffer device address、dynamic rendering 和
-  synchronization2 的 GPU/驱动
+**设计要点：**
+- 利用 `IRenderable` 多态接口实现统一渲染遍历——不管节点是否含有网格，都通过 `Draw()` 虚函数递归。
+- `Node::parent` 使用 `weak_ptr` 避免 parent↔children 的循环强引用导致内存泄漏。
+- `refreshTransform()` 在场景加载后调用一次，从根节点向下递归计算 `worldTransform = parentMatrix × localTransform`。
+- 实际渲染时 `Draw()` 传入 `topMatrix` 参数，与 `worldTransform` 相乘得到最终的模型矩阵，不会修改场景树本身的数据——确保遍历的无副作用性。
 
-渲染目标还要求：
+### 4. GLTF 加载与 Visitor 模式
 
-- `VK_FORMAT_R16G16B16A16_SFLOAT` 支持 color attachment、storage image、
-  linear-filtered sampled image 和 blit source；
-- 至少一个同时支持 depth attachment 与 sampled image 的深度格式；
-- swapchain format 支持 blit destination。
+`loadGltf()` 函数完成从文件解析到 GPU 资源创建的全流程：
 
-SDL2、glm、VMA、vk-bootstrap、ImGui、fastgltf、fmt 和 stb_image 已包含在
-`third_party/`。系统 `simdjson` 是可选项；找不到时 fastgltf 可能在配置阶段下载兼容
-依赖。
+```
+loadGltf(engine, filePath)
+ ├─ fastgltf::Parser 解析 .gltf / .glb
+ ├─ 加载纹理 ─── std::visit(fastgltf::visitor{...}, image.data)
+ │   ├─ URI 路径  → stbi_load() → engine->create_image()
+ │   ├─ 内嵌 Vector → stbi_load_from_memory() → engine->create_image()
+ │   └─ BufferView  → 二次 visit 取出数据 → engine->create_image()
+ ├─ 加载材质 ─── 读取 PBR 参数 → write_material() 生成 MaterialInstance
+ ├─ 加载网格 ─── iterateAccessor 读取 index/position/normal/uv/color → uploadMesh()
+ ├─ 构建节点 ─── std::visit(fastgltf::visitor{...}, node.transform)
+ │   ├─ TransformMatrix → 直接 memcpy
+ │   └─ TRS → glm::translate × glm::toMat4(quat) × glm::scale
+ ├─ 建立父子关系 → children.push_back / parent 赋值
+ └─ 找到顶层节点 → refreshTransform(I)
+```
 
-### macOS
+**Visitor 模式的应用**：fastgltf 使用 `std::variant` 表示数据源（URI / 内嵌向量 / BufferView）和变换类型（矩阵 / TRS）。通过 `std::visit` + `fastgltf::visitor`（本质是 overloaded lambda 集合），针对每种变体类型提供不同的处理逻辑，在编译期进行类型安全的分派，避免了运行时的 `dynamic_cast` 或类型标签判断。
 
-可以使用 LunarG Vulkan SDK，也可以安装 Homebrew 依赖：
+### 5. Push Constants 与 VkDeviceAddress 数据传递
+
+```
+GPU 端着色器（mesh.vert）：
+┌─────────────────────────────────────────────┐
+│ layout(push_constant) uniform constants {   │
+│   mat4 render_matrix;      ← 模型矩阵       │
+│   VertexBuffer vertexBuffer; ← 64位GPU地址   │
+│ }                                           │
+│                                             │
+│ layout(buffer_reference) readonly buffer     │
+│   VertexBuffer { Vertex vertices[]; };      │
+│                                             │
+│ Vertex v = vertexBuffer.vertices[gl_VertexIndex]; │
+└─────────────────────────────────────────────┘
+
+CPU 端每个 DrawCall：
+ vkCmdPushConstants(cmd, layout, VERTEX_BIT, 0, sizeof(GPUDrawPushConstants), &push);
+   └── push.worldMatrix = nodeMatrix      (glm::mat4, 64 bytes)
+       push.vertexBuffer = bufferAddress  (VkDeviceAddress, 8 bytes)
+```
+
+**设计要点：**
+- 顶点数据不通过传统的 Vertex Input Binding 传递，而是以 Storage Buffer 形式上传到 GPU，通过 `VkDeviceAddress`（Buffer Device Address 特性）获取其 64 位 GPU 虚拟地址，以 Push Constants 的形式传给着色器。
+- 着色器中使用 `GL_EXT_buffer_reference` 扩展将该地址解引用为结构化的 `VertexBuffer`，直接用 `gl_VertexIndex` 索引获取顶点——无需 VkVertexInputBindingDescription，管线配置更简洁。
+- Push Constants 仅 72 字节（mat4 + uint64），远低于 Vulkan 规范保证的最小 128 字节上限，每次 `vkCmdDraw` 前更新，延迟极低。
+
+### 6. 描述符管理系统
+
+```
+DescriptorLayoutBuilder         DescriptorAllocatorGrowable        DescriptorWriter
+┌─────────────────────┐        ┌──────────────────────────┐       ┌─────────────────┐
+│ add_binding(bindIdx, │        │ readyPools: 可用池列表   │       │ write_image()   │
+│   descriptorType)   │        │ fullPools:  满载池列表   │       │ write_buffer()  │
+│ build(device,stage) │        │ setsPerPool (×1.5 增长)  │       │ update_set()    │
+└─────────────────────┘        │                          │       └─────────────────┘
+                               │ allocate(device, layout): │
+                               │  1. get_pool (ready→取出) │
+                               │  2. 分配失败→移入fullPools│
+                               │  3. 创建新pool重试       │
+                               │  4. 成功→放回readyPools  │
+                               └──────────────────────────┘
+```
+
+主要的 DescriptorSetLayout 如下：
+
+| Layout | Binding | 类型 | 用途 |
+|--------|---------|------|------|
+| `gpuSceneDataDescriptorLayout` | 0: UNIFORM_BUFFER, 1-4: IMAGE_SAMPLER | Vert+Frag | 场景矩阵、灯光、预过滤环境图、irradiance、阴影图和 BRDF LUT |
+| `materialLayout` | 0: UNIFORM_BUFFER, 1-4: IMAGE_SAMPLER | Vert+Frag | 材质常量、基础颜色、金属度粗糙度、法线和 emissive 贴图 |
+| `shadowSceneDescriptorLayout` | 0: UNIFORM_BUFFER | Vertex | 方向光观察投影矩阵 |
+| `taaDescriptorLayout` | 0-2: IMAGE_SAMPLER, 3: STORAGE_IMAGE, 4: UNIFORM_BUFFER | Compute | 当前颜色、深度、历史颜色、输出图像和 TAA 参数 |
+| `toneMapDescriptorLayout` | 0: IMAGE_SAMPLER, 1: STORAGE_IMAGE, 2: UNIFORM_BUFFER | Compute | HDR 输入、最终输出和后处理参数 |
+| `iblDescriptorLayout` | 0: IMAGE_SAMPLER, 1: STORAGE_IMAGE | Compute | HDR 输入与 IBL 预计算目标图像 |
+
+全局资源使用全局 `DescriptorAllocatorGrowable`；每帧临时资源（如场景 Uniform Buffer）使用 `FrameData._frameDescriptors`，每帧 `clear_pools()` 重置后重新分配。
+
+### 7. 渲染循环
+
+每帧按以下顺序执行：
+
+1. 更新相机和场景树，生成不透明与透明物体的绘制列表。
+2. 等待当前帧槽位的 Fence，获取交换链图像。获取成功后才重置 Fence。
+3. 从方向光视角绘制不透明物体，生成阴影深度图。
+4. 主图形通道清除颜色附件，绘制 PBR 材质并采样阴影图和环境贴图。
+5. TAA 可选地写入历史图像。色调映射通道计算 Bloom、曝光和 ACES，并按交换链格式处理线性到 sRGB 的转换，最后输出图像。
+6. 最终图像复制到交换链，ImGui 在交换链图像上绘制，然后提交并呈现。
+
+**同步策略：**
+
+| 同步原语 | 类型 | 作用 |
+|----------|------|------|
+| `renderFence` | CPU↔GPU | CPU 等待上一帧绘制完成后才重用该帧的 CommandBuffer 和临时资源 |
+| `swapchainSemaphore` | GPU↔GPU | 确保交换链图像获取完毕后才开始渲染 |
+| `renderSemaphore` | GPU↔GPU | 确保渲染完毕后才提交到显示 |
+| `VkImageMemoryBarrier2` | GPU 内部 | 图像布局转换时的管线阶段与内存访问同步 |
+
+### 8. RAII 与 DeletionQueue 生命周期管理
+
+```cpp
+struct DeletionQueue {
+    std::deque<std::function<void()>> deletors;
+    void push_function(std::function<void()>&& func);
+    void flush();  // 逆序执行所有销毁函数，保证依赖正确性
+};
+```
+
+引擎使用两级 DeletionQueue：
+- **`_mainDeletionQueue`**（全局级）：注册 VMA Allocator、Descriptor Pool/Layout、Pipeline、默认纹理/采样器、Immediate Submit Pool 等生命周期与引擎等长的资源。在 `cleanup()` 中 flush。
+- **`FrameData._deletionQueue`**（帧级）：注册每帧临时创建的 Uniform Buffer 等资源。在下一次使用该帧槽位时 flush。
+
+**加上 `LoadedGLTF` 析构函数**构成第三级——GLTF 场景拥有自己的描述符池、材质缓冲区、网格缓冲区和纹理，在 `~LoadedGLTF()` 中通过 `clearAll()` 统一释放。由于场景存储为 `shared_ptr<LoadedGLTF>`，当从 `loadedScenes` 中移除时自动触发析构。
+
+**为什么使用逆序 flush**：Vulkan 资源之间存在依赖关系（例如 ImageView 依赖 Image，DescriptorSet 依赖 DescriptorPool），后创建的资源通常依赖先创建的资源，因此必须先销毁后创建的（逆序）才能避免使用已释放资源的 Validation Error。
+
+### 9. 多帧并行 (Frame Overlap)
+
+```
+CPU 帧 N:    [录制 CmdBuf N] ──submit──> [GPU 执行帧 N]
+CPU 帧 N+1:  [录制 CmdBuf N+1] ─submit─> [GPU 执行帧 N+1]
+              ↑                              ↑
+          使用 _frames[1]              使用 _frames[0]（fence 保护）
+```
+
+设置 `FRAME_OVERLAP = 2`，CPU 端维护 2 套 FrameData（CommandPool/Buffer、Fence、Semaphore、帧级 DeletionQueue/DescriptorPool），实现经典的乒乓缓冲。CPU 在录制帧 N+1 时 GPU 可以并行执行帧 N，通过 Fence 保证不会覆写正在执行的帧资源。
+
+### 10. Vulkan 1.3 特性使用
+
+- **Dynamic Rendering** (`VK_KHR_dynamic_rendering`)：不再创建 `VkRenderPass` 和 `VkFramebuffer`，改用 `vkCmdBeginRendering` / `vkCmdEndRendering`，通过 `VkRenderingInfo` 直接指定颜色/深度附件，管线通过 `VkPipelineRenderingCreateInfo` 链接到 pNext。减少了大量模板对象管理。
+- **Synchronization2** (`VK_KHR_synchronization2`)：使用 `vkQueueSubmit2`、`VkImageMemoryBarrier2`、`vkCmdPipelineBarrier2` 等新 API，提供更精细的管线阶段 (`VK_PIPELINE_STAGE_2_*`) 和内存访问 (`VK_ACCESS_2_*`) 控制。
+- **Buffer Device Address** (`VK_KHR_buffer_device_address`)：为顶点缓冲区启用 GPU 虚拟地址访问（`VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`），配合着色器 `buffer_reference` 扩展实现无绑定 (Bindless) 风格的顶点数据访问。
+
+## 构建与运行
 
 ```bash
-brew install cmake ninja glslang molten-vk simdjson \
-  vulkan-headers vulkan-loader vulkan-validationlayers
+# 前提：安装 Vulkan SDK（含 glslangValidator）
+cmake -B build -S .
+cmake --build build --config Release
 
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DVKRENDERER_VALIDATION=AUTO
-cmake --build build -j
-./build/bin/engine
+# SPIR-V 着色器编译
+cmake --build build --target Shaders
+
+# 运行，默认加载 assets/sponza.glb
+./bin/engine
 ```
 
-Debug 构建默认请求 Validation Layer。配置阶段会查找 Homebrew 或 Vulkan SDK 中的
-layer，并在构建目录生成引用本地 dylib 绝对路径的 manifest，因此通常不需要手工设置
-`VK_LAYER_PATH` 或 `DYLD_LIBRARY_PATH`。
+## 控制
 
-### Linux
-
-Ubuntu/Debian 示例：
-
-```bash
-sudo apt install build-essential cmake ninja-build glslang-tools \
-  libvulkan-dev vulkan-tools vulkan-validationlayers \
-  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
-  libxfixes-dev libwayland-dev libxkbcommon-dev wayland-protocols
-
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DVKRENDERER_VALIDATION=AUTO
-cmake --build build -j
-./build/bin/engine
-```
-
-还需要安装与 GPU 对应的 Vulkan 驱动，例如 Mesa RADV/ANV 或 NVIDIA 驱动。
-
-### Windows
-
-安装 Visual Studio 2022 的 Desktop development with C++ workload 和 LunarG Vulkan
-SDK，然后在 Developer PowerShell 中运行：
-
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DVKRENDERER_VALIDATION=AUTO
-cmake --build build --config Debug
-.\build\bin\Debug\engine.exe
-```
-
-## Validation 与测试
-
-`VKRENDERER_VALIDATION` 支持：
-
-- `AUTO`：默认值；Debug 配置请求 Validation Layer，其他配置关闭。
-- `ON`：所有配置都请求 Validation Layer。
-- `OFF`：所有配置都关闭。
-
-这里使用的是“请求”而不是“强制”：本地找不到 layer 时程序仍可运行，但不会得到
-Validation 输出。
-
-构建和运行 CPU 数学测试：
-
-```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DBUILD_TESTING=ON
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-```
-
-当前测试覆盖 Vulkan `[0, 1]` clip-space AABB 视锥测试，CSM split、reversed-Z
-映射、clip containment、transition overlap 和 texel-snapping 稳定性，以及 glTF
-supported-subset 的正常/拒绝资产：non-indexed triangle、缺失 normal、mirrored
-transform、非法 topology 和 normal-map tangent 要求。LPV CPU reference tests 还覆盖
-体积坐标/半开边界、`[L0,Lx,Ly,Lz]` SH、face/side 传播、逐方向 Geometry Volume
-遮挡、`CosineLobe(-N)` irradiance 卷积、传播轮累积和 RSM 相机拟合。
-
-如果 Vulkan SDK 提供 `spirv-val`，还可以验证全部生成的 shader：
-
-```bash
-find build/share/vkrenderer/shaders -name '*.spv' \
-  -exec spirv-val --target-env vulkan1.2 {} \;
-```
-
-## 运行
-
-不带参数时加载仓库中的 Sponza：
-
-```bash
-./build/bin/engine
-```
-
-完整参数：
-
-```text
-VkRenderer [--scene file.gltf|file.glb]
-           [--resource-root directory]
-           [--frames count]
-```
-
-- 绝对 scene 路径会直接使用。
-- 相对 scene 路径从资源根目录下的 `assets/` 解析。
-- `--resource-root` 应指向同时包含 `assets/` 与 `shaders/` 的目录。
-- `--frames` 在渲染指定帧数后正常退出，主要用于 Validation smoke test。
-- 也可以用 `VKRENDERER_RESOURCE_ROOT` 指定资源根目录。
-- 开发构建会自动找到源码资产和构建目录中的 SPIR-V，所以可以从任意工作目录启动。
-
-安装后的布局也能直接运行：
-
-```bash
-cmake --install build --prefix install
-./install/bin/engine
-```
-
-## 操作与调试
-
-- `W/A/S/D`：移动相机。
-- 按住鼠标右键并移动：旋转相机。
-- `Render scale`：以 0.3–1.0 倍 swapchain 分辨率渲染，再线性放大。
-- `Frustum culling`：同时控制主相机和各 shadow cascade 的 CPU AABB 剔除。
-- `Anti-aliasing`：在 `Off` 与设备可用的 `MSAA 2x/4x` 之间切换。
-- `FXAA`：切换最终图像空间抗锯齿。
-- 阴影面板：调整距离、split lambda、级联 transition 和 normal bias。
-- LPV 面板：开关 GI，并调整 intensity、传播轮数/系数、Geometry Volume 遮挡和
-  injection bias；传播轮数范围为 1–16，默认 16。
-- 后处理面板：调整 exposure、bloom threshold、strength 和 radius。
-- Debug view：查看 Albedo、Normal、Metallic、Roughness、Direct、Shadow、
-  Emissive、Shadow cascades、Indirect diffuse、Direct + GI 和材质响应前的
-  LPV irradiance。
-
-材质/光照调试视图会绕过 Bloom、曝光和 ACES，并关闭 FXAA，以免后处理改变数据颜色。
-
-## 代码入口
-
-```text
-src/
-  vk_engine.*             初始化、资源生命周期和完整帧流程
-  vk_loader.*             glTF 场景、材质、纹理、bounds 与 GPU 上传
-  gltf_support.*          glTF 子集 preflight 与场景图约束
-  renderer_settings.h     运行时渲染参数
-  cascade_shadows.*       CSM split、frustum slice、稳定投影与 texel snapping
-  lpv.*                   LPV 网格、SH、CPU 传播规范与 RSM 相机拟合
-  culling.*               AABB 变换与 Vulkan clip-space 视锥测试
-  vk_dispatch.*           Vulkan 1.2 KHR / Vulkan 1.3 core 函数分发
-  vk_images.*             image layout transition 与 blit
-
-shaders/
-  mesh.*                  Forward PBR、CSM/LPV sampling 和调试输出
-  shadow.*                alpha-mask-aware 级联深度绘制
-  rsm.*                   方向光 RSM 的 normal 与 diffuse flux
-  lpv_*.comp              定点注入、准备、Geometry Volume 与 face/side 传播
-  lpv_common.glsl         CPU/GLSL 共用的 SH 约定在 shader 侧的定义
-  bloom.comp              bright-pass、下采样与 separable Gaussian
-  tonemap.comp            Bloom 合成、曝光和 ACES-style 近似
-  fxaa.comp               可选 FXAA 与最终输出编码
-```
-
-建议阅读顺序是 [docs/rendering.md](docs/rendering.md)、
-`src/renderer_settings.h`、`src/lpv.cpp`、`src/culling.cpp`、
-`src/cascade_shadows.cpp`，最后沿 `VulkanEngine::draw()` 阅读一帧。
-
-## 简历表述
-
-可以使用一条不夸大能力的描述：
-
-> Built a desktop-portable Vulkan 1.2 forward renderer with glTF
-> metallic-roughness direct-light PBR, stable three-cascade directional shadows,
-> RSM-injected LPV one-bounce diffuse GI, CPU AABB frustum culling, hardware
-> MSAA and HDR post-processing; validated the macOS/MoltenVK path on Apple
-> Silicon.
-
-面试时最值得展开的是：1.2/1.3 函数分发、Vulkan clip space 与 reversed-Z、PBR
-颜色空间、稳定 CSM、CPU 粗粒度剔除与 GPU triangle clipping 的职责边界、
-RSM/SH/Geometry Volume 的 LPV 数据流、fixed-function MSAA resolve，以及线性 HDR
-到显示输出的颜色处理。
+- 使用 `WASD` 移动相机。
+- 在场景区域按住鼠标右键并拖动可以旋转相机。
+- 使用 ImGui 面板调节渲染缩放、光照、阴影、TAA 和后处理参数。

@@ -1,31 +1,17 @@
 layout(set = 0, binding = 0) uniform  SceneData {
     mat4 viewproj;
-    mat4 view;
-    mat4 lightViewproj[3];
+    mat4 lightViewproj;
     vec4 cameraPosition;
     vec4 sunlightDirection;
     vec4 sunlightColor;
     vec4 renderParams;
     vec4 materialParams;
-    vec4 cascadeSplits;
-    vec4 cascadeTransitionStarts;
-    vec4 cascadeWorldUnitsPerTexel;
-    vec4 lpvMinimumCellSize;
-    // xyz is the grid dimension, w is zero when GI is disabled or its intensity.
-    vec4 lpvGridIntensity;
 } sceneData;
 
-layout(set = 0, binding = 1) uniform sampler2DArray shadowMap;
-
-struct LpvVoxel {
-    vec4 red;
-    vec4 green;
-    vec4 blue;
-};
-
-layout(std430, set = 0, binding = 2) readonly buffer LpvAccumulation {
-    LpvVoxel voxels[];
-} lpvAccumulation;
+layout(set = 0, binding = 1) uniform sampler2D environmentTex;
+layout(set = 0, binding = 2) uniform sampler2D irradianceTex;
+layout(set = 0, binding = 3) uniform sampler2D shadowMap;
+layout(set = 0, binding = 4) uniform sampler2D brdfLutTex;
 
 layout(set = 1, binding = 0) uniform GLTFMaterialData {
     vec4 colorFactors;

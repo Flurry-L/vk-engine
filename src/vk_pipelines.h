@@ -1,11 +1,8 @@
-﻿#pragma once
+﻿#pragma once 
 #include <vk_types.h>
 
-#include <filesystem>
-
 namespace vkutil {
-    bool load_shader_module(const std::filesystem::path& filePath, VkDevice device,
-                            VkShaderModule* outShaderModule);
+    bool load_shader_module(const char* filePath, VkDevice device, VkShaderModule* outShaderModule);
 };
 
 class PipelineBuilder {
@@ -13,12 +10,12 @@ public:
     std::vector<VkPipelineShaderStageCreateInfo> _shaderStages;
     VkPipelineInputAssemblyStateCreateInfo _inputAssembly;
     VkPipelineRasterizationStateCreateInfo _rasterizer;
-    std::vector<VkPipelineColorBlendAttachmentState> _colorBlendAttachments;
+    VkPipelineColorBlendAttachmentState _colorBlendAttachment;
     VkPipelineMultisampleStateCreateInfo _multisampling;
     VkPipelineLayout _pipelineLayout;
     VkPipelineDepthStencilStateCreateInfo _depthStencil;
     VkPipelineRenderingCreateInfo _renderInfo;
-    std::vector<VkFormat> _colorAttachmentFormats;
+    VkFormat _colorAttachmentFormat;
     bool _colorAttachmentEnabled{ true };
 
     PipelineBuilder() {
@@ -37,13 +34,11 @@ public:
 
     void set_cull_mode(VkCullModeFlags cullMode, VkFrontFace frontFace);
 
-    void set_multisampling(VkSampleCountFlagBits samples);
     void set_multisampling_none();
 
     void disable_blending();
 
     void set_color_attachment_format(VkFormat format);
-    void set_color_attachment_formats(std::span<const VkFormat> formats);
     void disable_color_attachment();
 
     void set_depth_format(VkFormat format);
@@ -54,5 +49,4 @@ public:
 
     void enable_blending_additive();
     void enable_blending_alphablend();
-    void disable_color_attachment_write(uint32_t attachmentIndex);
 };

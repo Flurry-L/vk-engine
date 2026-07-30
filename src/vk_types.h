@@ -8,11 +8,9 @@
 #include <vector>
 #include <span>
 #include <array>
-#include <cstddef>
 #include <functional>
 #include <deque>
 
-#include <culling.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_enum_string_helper.h>
 #include <vk_mem_alloc.h>
@@ -33,17 +31,17 @@
     } while (0)
 
 struct AllocatedImage {
-    VkImage image{}; // 资源的句柄
-    VkImageView imageView{}; // 视图，定义了如何解释图像数据
-    VmaAllocation allocation{}; // 真正的显存占用，记录了图像在显存中的具体位置、偏移量以及大小
-    VkExtent3D imageExtent{}; // 尺寸
-    VkFormat imageFormat{}; // 存储格式
+    VkImage image; // 资源的句柄
+    VkImageView imageView; // 视图，定义了如何解释图像数据
+    VmaAllocation allocation; // 真正的显存占用，记录了图像在显存中的具体位置、偏移量以及大小
+    VkExtent3D imageExtent; // 尺寸
+    VkFormat imageFormat; // 存储格式
 };
 
 struct AllocatedBuffer {
-    VkBuffer buffer{};
-    VmaAllocation allocation{};
-    VmaAllocationInfo info{};
+    VkBuffer buffer;
+    VmaAllocation allocation;
+    VmaAllocationInfo info;
 };
 
 struct Vertex {
@@ -52,18 +50,9 @@ struct Vertex {
     glm::vec3 normal;
     float uv_y;
     glm::vec4 color;
-    // glTF stores tangent.xyz plus the bitangent handedness in tangent.w.
-    // A zero w marks primitives that do not carry a tangent accessor.
-    glm::vec4 tangent;
 };
 
-static_assert(sizeof(Vertex) == 64);
-static_assert(offsetof(Vertex, position) == 0);
-static_assert(offsetof(Vertex, uv_x) == 12);
-static_assert(offsetof(Vertex, normal) == 16);
-static_assert(offsetof(Vertex, uv_y) == 28);
-static_assert(offsetof(Vertex, color) == 32);
-static_assert(offsetof(Vertex, tangent) == 48);
+static_assert(sizeof(Vertex) == 48);
 
 // holds the resources needed for a mesh
 struct GPUMeshBuffers {
@@ -79,7 +68,6 @@ struct GPUDrawPushConstants {
     // 每次 vkCmdDraw 更新 buffer
     VkDeviceAddress vertexBuffer;
 };
-static_assert(sizeof(GPUDrawPushConstants) <= 128);
 
 enum class MaterialPass :uint8_t {
     MainColor,
@@ -92,11 +80,9 @@ struct MaterialPipeline {
 };
 
 struct MaterialInstance {
-    MaterialPipeline* pipeline{};
-    MaterialPipeline* msaaPipeline{};
-    VkDescriptorSet materialSet{};
-    MaterialPass passType{};
-    bool doubleSided{};
+    MaterialPipeline* pipeline;
+    VkDescriptorSet materialSet;
+    MaterialPass passType;
 };
 
 struct DrawContext;

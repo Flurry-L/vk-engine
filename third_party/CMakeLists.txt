@@ -6,7 +6,7 @@ add_library(vma INTERFACE)
 
 add_library(stb_image INTERFACE)
 
-add_subdirectory(fastgltf EXCLUDE_FROM_ALL)
+add_subdirectory(fastgltf)
 add_subdirectory(fmt EXCLUDE_FROM_ALL)
 add_subdirectory(SDL EXCLUDE_FROM_ALL)
 
@@ -20,7 +20,7 @@ target_link_libraries(vkbootstrap PUBLIC Vulkan::Vulkan $<$<BOOL:UNIX>:${CMAKE_D
 set_property(TARGET vkbootstrap PROPERTY CXX_STANDARD 20)
 
 #both vma and glm and header only libs so we only need the include path
-target_include_directories(vma SYSTEM INTERFACE vma)
+target_include_directories(vma INTERFACE vma)
 
 target_include_directories(glm INTERFACE glm)
 
@@ -33,7 +33,7 @@ target_include_directories(glm INTERFACE glm)
 
 add_library(imgui STATIC)
 
-target_include_directories(imgui SYSTEM PUBLIC imgui)
+target_include_directories(imgui PUBLIC imgui)
 
 target_sources(imgui PRIVATE 
   imgui/imgui.h
@@ -47,6 +47,6 @@ target_sources(imgui PRIVATE
   imgui/imgui_impl_sdl2.cpp
   )
 
-target_link_libraries(imgui PUBLIC Vulkan::Vulkan SDL2::SDL2-static)
+target_link_libraries(imgui PUBLIC Vulkan::Vulkan SDL2::SDL2)
 
 target_include_directories(stb_image INTERFACE stb_image)
