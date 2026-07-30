@@ -3,23 +3,36 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D hdrColor;
-layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D outputImage;
+layout(rgba16f, set = 0, binding = 1)
+    uniform writeonly image2D outputImage;
+layout(set = 0, binding = 3) uniform sampler2D bloomColor;
 
 layout(std140, set = 0, binding = 2) uniform ToneMapData {
     vec4 renderSize;
-    vec4 settings;
-    vec4 outputSettings;
+    vec4 settings; // exposure, bloom strength, raw debug output, unused
 } toneData;
 
-vec3 sampleHdr(vec2 uv) {
-    vec2 scale = toneData.renderSize.xy / vec2(textureSize(hdrColor, 0));
-    return textureLod(hdrColor, uv * scale, 0.0).rgb;
+vec2 activeTextureUv(
+        vec2 activeUv, ivec2 allocationSize, vec2 activeSize) {
+    vec2 allocation = vec2(allocationSize);
+    vec2 minimumUv = 0.5 / allocation;
+    vec2 maximumUv = (activeSize - 0.5) / allocation;
+    return clamp(
+        activeUv * activeSize / allocation,
+        minimumUv, maximumUv);
 }
 
-vec3 brightPart(vec3 color, float threshold) {
-    float brightness = max(max(color.r, color.g), color.b);
-    float contribution = max(brightness - threshold, 0.0) / max(brightness, 0.0001);
-    return color * contribution;
+vec3 sampleHdr(vec2 activeUv) {
+    vec2 uv = activeTextureUv(
+        activeUv, textureSize(hdrColor, 0), toneData.renderSize.xy);
+    return textureLod(hdrColor, uv, 0.0).rgb;
+}
+
+vec3 sampleBloom(vec2 activeUv) {
+    vec2 activeSize = ceil(toneData.renderSize.xy * 0.5);
+    vec2 uv = activeTextureUv(
+        activeUv, textureSize(bloomColor, 0), activeSize);
+    return textureLod(bloomColor, uv, 0.0).rgb;
 }
 
 vec3 acesApproximation(vec3 color) {
@@ -28,13 +41,10 @@ vec3 acesApproximation(vec3 color) {
     const float c = 2.43;
     const float d = 0.59;
     const float e = 0.14;
-    return clamp((color * (a * color + b)) / (color * (c * color + d) + e), 0.0, 1.0);
-}
-
-vec3 linearToSrgb(vec3 color) {
-    vec3 low = color * 12.92;
-    vec3 high = 1.055 * pow(max(color, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
-    return mix(high, low, lessThanEqual(color, vec3(0.0031308)));
+    return clamp(
+        (color * (a * color + b))
+            / (color * (c * color + d) + e),
+        0.0, 1.0);
 }
 
 void main() {
@@ -46,21 +56,17 @@ void main() {
 
     vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
     vec3 hdr = sampleHdr(uv);
-    vec3 bloom = vec3(0.0);
-    vec2 texel = 1.0 / vec2(size);
-    const int sampleCount = 16;
-    for (int i = 0; i < sampleCount; ++i) {
-        float angle = 6.28318530718 * (float(i) + 0.5) / float(sampleCount);
-        float radius = toneData.settings.w * (0.35 + 0.65 * float((i % 4) + 1) / 4.0);
-        vec2 sampleUv = clamp(uv + vec2(cos(angle), sin(angle)) * texel * radius, vec2(0.0), vec2(1.0));
-        bloom += brightPart(sampleHdr(sampleUv), toneData.settings.y);
+    if (toneData.settings.z > 0.5) {
+        // Material/debug views represent data, not a photographed scene.
+        // Keep them free of bloom, exposure, and tone mapping.
+        imageStore(outputImage, pixel, vec4(clamp(hdr, 0.0, 1.0), 1.0));
+        return;
     }
-    bloom /= float(sampleCount);
 
-    vec3 exposed = (hdr + bloom * toneData.settings.z) * toneData.settings.x;
-    vec3 mapped = acesApproximation(exposed);
-    if (toneData.outputSettings.x > 0.5) {
-        mapped = linearToSrgb(mapped);
-    }
+    vec3 bloom = sampleBloom(uv);
+    vec3 mapped = acesApproximation(
+        (hdr + bloom * toneData.settings.y) * toneData.settings.x);
+    // Keep this intermediate linear. The final FXAA/output pass performs
+    // optional swapchain encoding after all filtering.
     imageStore(outputImage, pixel, vec4(mapped, 1.0));
 }

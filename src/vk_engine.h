@@ -7,8 +7,17 @@
 #include <vk_descriptors.h>
 #include <vk_loader.h>
 #include <camera.h>
+#include <renderer_settings.h>
+#include <resource_paths.h>
+#include <cascade_shadows.h>
+#include <lpv.h>
 
+#include <array>
+#include <cstddef>
+#include <filesystem>
 #include <unordered_map>
+#include <glm/vec2.hpp>
+#include <glm/vec4.hpp>
 
 // 创建新的 vulkan 对象时，只需要加入队列中
 struct DeletionQueue {
@@ -43,65 +52,124 @@ constexpr unsigned int FRAME_OVERLAP = 2;
 
 struct GPUSceneData {
 	glm::mat4 viewproj;
-	glm::mat4 lightViewproj;
+	glm::mat4 view;
+	std::array<glm::mat4, vkrenderer::shadows::kCascadeCount> lightViewproj;
 	glm::vec4 cameraPosition;
 	glm::vec4 sunlightDirection; // xyz stores the direction toward the light
 	glm::vec4 sunlightColor;
-	glm::vec4 renderParams; // IBL strength, shadow bias, normal strength, debug view
+	glm::vec4 renderParams; // shadow normal bias, normal strength, debug view, unused
 	glm::vec4 materialParams; // emissive strength, unused, unused, unused
+	glm::vec4 cascadeSplits;
+	glm::vec4 cascadeTransitionStarts;
+	glm::vec4 cascadeWorldUnitsPerTexel;
+	glm::vec4 lpvMinimumCellSize;
+	glm::vec4 lpvGridIntensity;
 };
+static_assert(sizeof(GPUSceneData) == 480);
+
+struct alignas(16) RsmLpvFrameData {
+	glm::mat4 lightViewProjection;
+	glm::mat4 inverseLightViewProjection;
+	glm::vec4 volumeMinimumCellSize;
+	glm::uvec4 gridDimensionsRsmResolution;
+	glm::vec4 lightDirectionIntensity;
+	glm::vec4 lightColorPropagation;
+	glm::vec4 injectionParameters;
+};
+static_assert(sizeof(RsmLpvFrameData) == 208);
+static_assert(offsetof(RsmLpvFrameData, lightViewProjection) == 0);
+static_assert(offsetof(RsmLpvFrameData, inverseLightViewProjection) == 64);
+static_assert(offsetof(RsmLpvFrameData, volumeMinimumCellSize) == 128);
+static_assert(offsetof(RsmLpvFrameData, gridDimensionsRsmResolution) == 144);
+static_assert(offsetof(RsmLpvFrameData, lightDirectionIntensity) == 160);
+static_assert(offsetof(RsmLpvFrameData, lightColorPropagation) == 176);
+static_assert(offsetof(RsmLpvFrameData, injectionParameters) == 192);
+
+struct alignas(16) AtomicLpvVoxel {
+	glm::ivec4 red;
+	glm::ivec4 green;
+	glm::ivec4 blue;
+	glm::ivec4 geometry;
+	// x counts radiance samples. Geometry remains an area-weighted sum.
+	glm::ivec4 metadata;
+};
+static_assert(sizeof(AtomicLpvVoxel) == 80);
+
+struct LpvPropagationPushConstants {
+	uint32_t applyGeometryOcclusion;
+};
+static_assert(sizeof(LpvPropagationPushConstants) == 4);
+
+inline constexpr uint32_t kLpvGridDimension = 32;
+inline constexpr uint32_t kRsmResolution = 512;
 
 struct ShadowSceneData {
 	glm::mat4 lightViewProjection;
 };
 
-struct TaaData {
-	glm::mat4 inverseViewProjection;
-	glm::mat4 previousViewProjection;
-	glm::vec4 renderSize;
-	glm::vec4 settings; // history feedback, history validity, unused, unused
-};
-
 struct ToneMapData {
 	glm::vec4 renderSize;
-	glm::vec4 settings; // exposure, bloom threshold, bloom strength, bloom radius
-	glm::vec4 outputSettings; // encode sRGB manually for UNORM swapchains, unused, unused, unused
+	glm::vec4 settings; // exposure, bloom strength, raw debug output, unused
+};
+static_assert(sizeof(ToneMapData) == 32);
+
+struct BloomPushConstants {
+	glm::ivec2 sourceSize;
+	glm::ivec2 outputSize;
+	glm::ivec2 direction; // (0,0) downsample, (1,0)/(0,1) Gaussian blur
+	float threshold;
+	float radius;
+};
+static_assert(sizeof(BloomPushConstants) == 32);
+
+struct FxaaPushConstants {
+	glm::ivec2 renderSize;
+	int32_t enabled;
+	int32_t encodeSrgb;
 };
 
-struct IblPushConstants {
-	uint32_t width;
-	uint32_t height;
-	uint32_t sampleCount;
-	float roughness;
+struct EngineConfig {
+	std::filesystem::path executablePath;
+	std::filesystem::path resourceRoot;
+	std::filesystem::path scene = "sponza.glb";
+	std::optional<uint32_t> frameLimit;
+	bool lpvStats{ false };
 };
 
 struct GLTFMetallic_Roughness {
-	MaterialPipeline opaquePipeline;
-	MaterialPipeline transparentPipeline;
+		MaterialPipeline opaquePipeline{};
+		MaterialPipeline transparentPipeline{};
+		MaterialPipeline opaqueMsaaPipeline{};
+		MaterialPipeline transparentMsaaPipeline{};
+		MaterialPipeline doubleSidedOpaquePipeline{};
+		MaterialPipeline doubleSidedTransparentPipeline{};
+		MaterialPipeline doubleSidedOpaqueMsaaPipeline{};
+		MaterialPipeline doubleSidedTransparentMsaaPipeline{};
 
 	VkDescriptorSetLayout materialLayout;
 
 	struct MaterialConstants {
-		glm::vec4 colorFactors;
-		glm::vec4 metal_rough_factors;
-		glm::vec4 emissiveFactors;
-		glm::vec4 materialSettings; // alpha cutoff, alpha mode, unused, unused
+			glm::vec4 colorFactors;
+			glm::vec4 metal_rough_factors;
+			glm::vec4 emissiveFactors;
+			// alpha cutoff, alpha mode, normalTexture.scale, double-sided flag
+			glm::vec4 materialSettings;
 		//padding, we need it anyway for uniform buffers
 		glm::vec4 extra[12];
 	};
 	static_assert(sizeof(MaterialConstants) == 256);
 
-	struct MaterialResources {
-		AllocatedImage colorImage;
-		VkSampler colorSampler;
-		AllocatedImage metalRoughImage;
-		VkSampler metalRoughSampler;
-		AllocatedImage normalImage;
-		VkSampler normalSampler;
-		AllocatedImage emissiveImage;
-		VkSampler emissiveSampler;
-		VkBuffer dataBuffer;
-		uint32_t dataBufferOffset;
+		struct MaterialResources {
+			VkImageView colorImageView;
+			VkSampler colorSampler;
+			VkImageView metalRoughImageView;
+			VkSampler metalRoughSampler;
+			VkImageView normalImageView;
+			VkSampler normalSampler;
+			VkImageView emissiveImageView;
+			VkSampler emissiveSampler;
+			VkBuffer dataBuffer;
+			uint32_t dataBufferOffset;
 	};
 
 	DescriptorWriter writer;
@@ -109,7 +177,9 @@ struct GLTFMetallic_Roughness {
 	void build_pipelines(VulkanEngine* engine);
 	void clear_resources(VkDevice device);
 
-	MaterialInstance write_material(VkDevice device, MaterialPass pass, const MaterialResources& resources, DescriptorAllocatorGrowable& descriptorAllocator);
+		MaterialInstance write_material(VkDevice device, MaterialPass pass,
+			bool doubleSided, const MaterialResources& resources,
+			DescriptorAllocatorGrowable& descriptorAllocator);
 };
 
 struct MeshNode : public Node {
@@ -127,6 +197,7 @@ struct RenderObject {
 	MaterialInstance* material;
 
 	glm::mat4 transform;
+	Bounds bounds;
 	VkDeviceAddress vertexBufferAddress;
 };
 
@@ -136,9 +207,20 @@ struct DrawContext {
 	std::vector<RenderObject> TransparentSurfaces;
 };
 
+struct RenderStats {
+	uint32_t totalObjects{ 0 };
+	uint32_t frustumCulled{ 0 };
+	uint32_t visibleObjects{ 0 };
+	uint32_t mainDraws{ 0 };
+	uint32_t shadowDraws{ 0 };
+	uint32_t rsmDraws{ 0 };
+};
+
 
 class VulkanEngine {
 public:
+	~VulkanEngine() { cleanup(); }
+
 	Camera mainCamera;
 	bool _isInitialized{ false };
 	int _frameNumber {0};
@@ -150,7 +232,7 @@ public:
 	static VulkanEngine& Get();
 
 	//initializes everything in the engine
-	void init();
+	void init(const EngineConfig& config = {});
 
 	//shuts down the engine
 	void cleanup();
@@ -190,15 +272,30 @@ public:
 	// draw resources
 	AllocatedImage _drawImage;
 	AllocatedImage _depthImage;
+	AllocatedImage _msaaColorImage{};
+	AllocatedImage _msaaDepthImage{};
 	AllocatedImage _shadowDepthImage;
-	AllocatedImage _taaHistoryImages[2];
+	std::array<VkImageView, vkrenderer::shadows::kCascadeCount>
+		_shadowLayerViews{};
+	AllocatedImage _bloomImages[2];
+	AllocatedImage _toneMappedImage;
 	AllocatedImage _finalImage;
-	VkExtent2D _drawExtent;
+	AllocatedImage _rsmDepthImage;
+	AllocatedImage _rsmNormalImage;
+	AllocatedImage _rsmFluxImage;
+		AllocatedBuffer _lpvAtomicInjection;
+		std::array<AllocatedBuffer, 2> _lpvPropagation;
+			AllocatedBuffer _lpvAccumulation;
+			AllocatedBuffer _lpvGeometry;
+			AllocatedBuffer _lpvStatsReadback;
+			bool _lpvStatsCaptured{ false };
+			bool _lpvStatsReported{ false };
+			int _lpvStatsIterationCount{ 0 };
+			VkExtent2D _drawExtent;
 	VkExtent2D _shadowExtent{ 2048, 2048 };
-	float renderScale = 1.f;
-
-	// descriptor
-	DescriptorAllocatorGrowable globalDescriptorAllocator;
+	VkFormat _depthFormat{ VK_FORMAT_UNDEFINED };
+	VkSampleCountFlagBits _msaaSamples{ VK_SAMPLE_COUNT_1_BIT };
+	RendererSettings rendererSettings;
 
 	// immediate submit
 	VkFence _immFence;
@@ -211,92 +308,106 @@ public:
 	VkDescriptorSetLayout _gpuSceneDataDescriptorLayout;
 
 	AllocatedImage _whiteImage;
+	AllocatedImage _blackImage;
 	AllocatedImage _errorCheckerboardImage;
 	AllocatedImage _flatNormalImage;
-	AllocatedImage _environmentImage;
-	AllocatedImage _irradianceImage;
-	AllocatedImage _prefilteredEnvironmentImage;
-	AllocatedImage _brdfLutImage;
 
 	VkSampler _defaultSamplerLinear;
 	VkSampler _defaultSamplerNearest;
-	VkSampler _environmentSampler;
 	VkSampler _shadowSampler;
 
 	VkDescriptorSetLayout _shadowSceneDescriptorLayout;
-	VkDescriptorSetLayout _taaDescriptorLayout;
+	VkDescriptorSetLayout _rsmDescriptorLayout;
+	VkDescriptorSetLayout _lpvInjectDescriptorLayout;
+	VkDescriptorSetLayout _lpvPrepareDescriptorLayout;
+	VkDescriptorSetLayout _lpvPropagationDescriptorLayout;
+	VkDescriptorSetLayout _bloomDescriptorLayout;
 	VkDescriptorSetLayout _toneMapDescriptorLayout;
-	VkDescriptorSetLayout _iblDescriptorLayout;
+	VkDescriptorSetLayout _fxaaDescriptorLayout;
 	VkPipelineLayout _shadowPipelineLayout;
-	VkPipelineLayout _taaPipelineLayout;
+	VkPipelineLayout _rsmPipelineLayout;
+	VkPipelineLayout _lpvInjectPipelineLayout;
+	VkPipelineLayout _lpvPreparePipelineLayout;
+	VkPipelineLayout _lpvPropagationPipelineLayout;
+	VkPipelineLayout _bloomPipelineLayout;
 	VkPipelineLayout _toneMapPipelineLayout;
-	VkPipelineLayout _iblPipelineLayout;
+	VkPipelineLayout _fxaaPipelineLayout;
 	VkPipeline _shadowPipeline;
-	VkPipeline _taaPipeline;
+	VkPipeline _shadowDoubleSidedPipeline;
+	VkPipeline _rsmPipeline;
+	VkPipeline _rsmDoubleSidedPipeline;
+	VkPipeline _lpvInjectPipeline;
+	VkPipeline _lpvPreparePipeline;
+	VkPipeline _lpvPropagationPipeline;
+	VkPipeline _bloomPipeline;
 	VkPipeline _toneMapPipeline;
-	VkPipeline _irradiancePipeline;
-	VkPipeline _prefilterEnvironmentPipeline;
-	VkPipeline _brdfLutPipeline;
+	VkPipeline _fxaaPipeline;
 
-	bool taaEnabled = false;
-	bool _taaHistoryValid = false;
-	bool _taaImageInitialized[2]{ false, false };
-	float taaFeedback = 0.9f;
-	float exposure = 1.f;
-	float bloomThreshold = 1.f;
-	float bloomStrength = 0.15f;
-	float bloomRadius = 6.f;
-	float iblStrength = 0.4f;
-	float shadowBias = 0.0015f;
-	float shadowArea = 20.f;
-	float normalStrength = 1.f;
-	float emissiveStrength = 2.5f;
-	float sunIntensity = 3.f;
-	int debugView = 0;
-	glm::mat4 _lightViewProjection{ 1.f };
-	glm::mat4 _previousViewProjection{ 1.f };
+	glm::mat4 _cameraProjection{ 1.f };
+	vkrenderer::shadows::CascadeShadowSet _cascadeShadows{};
+	vkrenderer::gi::LpvGrid _lpvGrid{};
+	vkrenderer::gi::DirectionalRsmCamera _rsmCamera{};
+	RsmLpvFrameData _rsmLpvFrameData{};
 
 	GLTFMetallic_Roughness metalRoughMaterial;
 
 	DrawContext mainDrawContext;
+	DrawContext visibleDrawContext;
+	RenderStats renderStats;
 	std::unordered_map<std::string, std::shared_ptr<LoadedGLTF>> loadedScenes;
+	ResourcePaths _resources;
+	EngineConfig _config;
 
 
 public:
-	AllocatedImage create_image(VkExtent3D size, VkFormat format, VkImageUsageFlags usage, bool mipmapped = false);
-	AllocatedImage create_image(void* data, VkExtent3D size, VkFormat format, VkImageUsageFlags usage, bool mipmapped = false);
+	AllocatedImage create_image(VkExtent3D size, VkFormat format, VkImageUsageFlags usage,
+		bool mipmapped = false,
+		VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+		uint32_t arrayLayers = 1,
+		VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D);
+	AllocatedImage create_image(void* data, VkExtent3D size, VkFormat format,
+			VkImageUsageFlags usage, bool mipmapped = false);
 	AllocatedImage create_image(const void* data, size_t dataSize, VkExtent3D size, VkFormat format,
-		VkImageUsageFlags usage, bool mipmapped = false);
+			VkImageUsageFlags usage, bool mipmapped = false);
 	void destroy_image(const AllocatedImage& image);
 	void destroy_buffer(const AllocatedBuffer &buffer);
 	FrameData& get_current_frame() { return _frames[_frameNumber % FRAME_OVERLAP]; }
 	GPUMeshBuffers uploadMesh(std::span<uint32_t> indices, std::span<Vertex> vertices);
 	AllocatedBuffer create_buffer(size_t allocSize, VkBufferUsageFlags usage, VmaMemoryUsage memoryUsage);
+	void flush_buffer(const AllocatedBuffer& buffer, VkDeviceSize offset = 0,
+		VkDeviceSize size = VK_WHOLE_SIZE);
 private:
 	void init_vulkan();
 	void init_swapchain();
 	void init_commands();
 	void init_sync_structures();
+	void init_gi_resources();
 
-	void create_swapchain(uint32_t width, uint32_t height);
-	void resize_swapchain();
+		void create_swapchain(uint32_t width, uint32_t height);
+		void create_render_targets();
+		void destroy_render_targets();
+		void resize_swapchain();
 	void destroy_swapchain();
 
 	void init_descriptors();
 
 	void init_pipelines();
 	void init_shadow_pipeline();
+	void init_gi_pipelines();
 	void init_post_process_pipelines();
-	void init_ibl_pipelines();
 
 	void init_imgui();
 	void draw_imgui(VkCommandBuffer cmd, VkImageView targetImageView);
 
-	void draw_geometry(VkCommandBuffer cmd);
-	void draw_shadow_map(VkCommandBuffer cmd);
-	VkImage draw_post_process(VkCommandBuffer cmd);
-	void update_light_matrices();
-	void create_environment_maps();
+			void draw_geometry(VkCommandBuffer cmd);
+			void draw_shadow_map(VkCommandBuffer cmd);
+				void draw_rsm(VkCommandBuffer cmd, const AllocatedBuffer& frameData);
+				void run_lpv(VkCommandBuffer cmd, const AllocatedBuffer& frameData);
+				void report_lpv_stats();
+				AllocatedBuffer upload_lpv_frame_data();
+			VkImageView run_bloom(VkCommandBuffer cmd);
+		VkImage draw_post_process(VkCommandBuffer cmd);
+		void update_light_matrices();
 
 
 

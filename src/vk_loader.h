@@ -10,6 +10,7 @@ struct GeoSurface {
     uint32_t startIndex;
     uint32_t count;
     std::shared_ptr<GLTFMaterial> material;
+    Bounds bounds;
 };
 
 struct MeshAsset {

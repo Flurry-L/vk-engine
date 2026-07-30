@@ -2,7 +2,8 @@
 #include <fstream>
 #include <vk_initializers.h>
 
-bool vkutil::load_shader_module(const char* filePath, VkDevice device, VkShaderModule* outShaderModule) {
+bool vkutil::load_shader_module(const std::filesystem::path& filePath, VkDevice device,
+                                VkShaderModule* outShaderModule) {
     std::ifstream file(filePath, std::ios::ate | std::ios::binary);
     if (!file.is_open()) {
         return false;
@@ -32,11 +33,12 @@ void PipelineBuilder::clear() {
     // clear all of the structs we need back to 0 with their correct stype
     _inputAssembly = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
     _rasterizer = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
-    _colorBlendAttachment = {};
+    _colorBlendAttachments.assign(1, {});
     _multisampling = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     _pipelineLayout = {};
     _depthStencil = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
     _renderInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    _colorAttachmentFormats.assign(1, VK_FORMAT_UNDEFINED);
     _colorAttachmentEnabled = true;
     _shaderStages.clear();
 }
@@ -59,8 +61,10 @@ VkPipeline PipelineBuilder::build_pipeline(VkDevice device) {
 
     colorBlending.logicOpEnable = VK_FALSE;
     colorBlending.logicOp = VK_LOGIC_OP_COPY;
-    colorBlending.attachmentCount = _colorAttachmentEnabled ? 1u : 0u;
-    colorBlending.pAttachments = _colorAttachmentEnabled ? &_colorBlendAttachment : nullptr;
+    colorBlending.attachmentCount = _colorAttachmentEnabled
+        ? static_cast<uint32_t>(_colorBlendAttachments.size()) : 0u;
+    colorBlending.pAttachments = _colorAttachmentEnabled
+        ? _colorBlendAttachments.data() : nullptr;
 
     // completely clear VertexInputStateCreateInfo, as we have no need for it
     VkPipelineVertexInputStateCreateInfo _vertexInputInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
@@ -141,33 +145,46 @@ void PipelineBuilder::set_cull_mode(VkCullModeFlags cullMode, VkFrontFace frontF
     _rasterizer.frontFace = frontFace;
 }
 
-void PipelineBuilder::set_multisampling_none()
+void PipelineBuilder::set_multisampling(VkSampleCountFlagBits samples)
 {
     _multisampling.sampleShadingEnable = VK_FALSE;
-    // multisampling defaulted to no multisampling (1 sample per pixel)
-    _multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    _multisampling.rasterizationSamples = samples;
     _multisampling.minSampleShading = 1.0f;
     _multisampling.pSampleMask = nullptr;
-    // no alpha to coverage either
     _multisampling.alphaToCoverageEnable = VK_FALSE;
     _multisampling.alphaToOneEnable = VK_FALSE;
 }
 
+void PipelineBuilder::set_multisampling_none()
+{
+    set_multisampling(VK_SAMPLE_COUNT_1_BIT);
+}
+
 void PipelineBuilder::disable_blending()
 {
-    // default write mask
-    _colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    // no blending
-    _colorBlendAttachment.blendEnable = VK_FALSE;
+    for (VkPipelineColorBlendAttachmentState& attachment : _colorBlendAttachments) {
+        attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+            | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        attachment.blendEnable = VK_FALSE;
+    }
 }
 
 void PipelineBuilder::set_color_attachment_format(VkFormat format)
 {
+    set_color_attachment_formats(std::span<const VkFormat>(&format, 1));
+}
+
+void PipelineBuilder::set_color_attachment_formats(std::span<const VkFormat> formats)
+{
     _colorAttachmentEnabled = true;
-    _colorAttachmentFormat = format;
-    // connect the format to the renderInfo  structure
-    _renderInfo.colorAttachmentCount = 1;
-    _renderInfo.pColorAttachmentFormats = &_colorAttachmentFormat;
+    VkPipelineColorBlendAttachmentState defaultBlend{};
+    if (!_colorBlendAttachments.empty()) {
+        defaultBlend = _colorBlendAttachments.front();
+    }
+    _colorAttachmentFormats.assign(formats.begin(), formats.end());
+    _colorBlendAttachments.resize(_colorAttachmentFormats.size(), defaultBlend);
+    _renderInfo.colorAttachmentCount = static_cast<uint32_t>(_colorAttachmentFormats.size());
+    _renderInfo.pColorAttachmentFormats = _colorAttachmentFormats.data();
 }
 
 void PipelineBuilder::disable_color_attachment()
@@ -209,23 +226,45 @@ void PipelineBuilder::enable_depthtest(bool depthWriteEnable, VkCompareOp op)
 }
 
 void PipelineBuilder::enable_blending_additive() {
-    _colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    _colorBlendAttachment.blendEnable = VK_TRUE;
-    _colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    _colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-    _colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
-    _colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    _colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    _colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    for (VkPipelineColorBlendAttachmentState& attachment : _colorBlendAttachments) {
+        attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+            | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        attachment.blendEnable = VK_TRUE;
+        attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.colorBlendOp = VK_BLEND_OP_ADD;
+        // Alpha is not used by the final HDR target. Keeping the destination
+        // alpha also lets a transparent draw preserve auxiliary MRTs by
+        // outputting alpha zero, while every attachment uses the same state.
+        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
 }
 
 void PipelineBuilder::enable_blending_alphablend() {
-    _colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    _colorBlendAttachment.blendEnable = VK_TRUE;
-    _colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    _colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-    _colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
-    _colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    _colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-    _colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    for (VkPipelineColorBlendAttachmentState& attachment : _colorBlendAttachments) {
+        attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT
+            | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        attachment.blendEnable = VK_TRUE;
+        attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        attachment.colorBlendOp = VK_BLEND_OP_ADD;
+        // The HDR target's alpha is not consumed. Preserve it while blending
+        // straight-alpha material color into RGB.
+        attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        attachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+}
+
+void PipelineBuilder::disable_color_attachment_write(uint32_t attachmentIndex)
+{
+    if (attachmentIndex >= _colorBlendAttachments.size()) {
+        return;
+    }
+    VkPipelineColorBlendAttachmentState& attachment =
+        _colorBlendAttachments[attachmentIndex];
+    attachment.colorWriteMask = 0;
+    attachment.blendEnable = VK_FALSE;
 }
