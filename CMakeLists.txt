@@ -1,4 +1,4 @@
-﻿# CMakeList.txt : CMake project for vulkan_guide, include source and define
+# CMakeList.txt : CMake project for vulkan_guide, include source and define
 # project specific logic here.
 #
 cmake_minimum_required (VERSION 3.20)
@@ -36,6 +36,7 @@ foreach(GLSL ${GLSL_SOURCE_FILES})
     COMMAND ${GLSL_VALIDATOR} -V -I${PROJECT_SOURCE_DIR}/shaders ${GLSL} -o ${SPIRV}
     DEPENDS ${GLSL}
       "${PROJECT_SOURCE_DIR}/shaders/input_structures.glsl"
+      "${PROJECT_SOURCE_DIR}/shaders/pbr_common.glsl"
       "${PROJECT_SOURCE_DIR}/shaders/ibl_common.glsl")
   list(APPEND SPIRV_BINARY_FILES ${SPIRV})
 endforeach(GLSL)

@@ -1,4 +1,4 @@
-﻿// vulkan_guide.h : Include file for standard system include files,
+// vulkan_guide.h : Include file for standard system include files,
 // or project specific include files.
 #pragma once
 
@@ -62,11 +62,27 @@ struct GPUMeshBuffers {
     VkDeviceAddress vertexBufferAddress;
 };
 
+// GPU 光源结构（64B），与 shaders/input_structures.glsl 中的 Light 对应
+struct GPULight {
+    glm::vec4 positionType;   // xyz = 位置, w = 类型 (0=方向光 1=点光 2=聚光)
+    glm::vec4 directionRange; // xyz = 方向, w = 范围
+    glm::vec4 colorIntensity; // rgb = 颜色, w = 强度
+    glm::vec4 spotParams;     // x = cosInner, y = cosOuter, z = 阴影索引(-1 表示无阴影), w = 未用
+};
+static_assert(sizeof(GPULight) == 64);
+
 // push constants for our mesh object draws
 struct GPUDrawPushConstants {
     glm::mat4 worldMatrix;
     // 每次 vkCmdDraw 更新 buffer
     VkDeviceAddress vertexBuffer;
+};
+
+// 阴影 pass 的 push constants，额外携带阴影矩阵索引（太阳/spot/point 各面共用一条管线）
+struct GPUShadowPushConstants {
+    glm::mat4 worldMatrix;
+    VkDeviceAddress vertexBuffer;
+    uint32_t matrixIndex;
 };
 
 enum class MaterialPass :uint8_t {

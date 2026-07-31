@@ -1,0 +1,160 @@
+#version 450
+
+// 延迟光照：读取 G-buffer + 阴影 + IBL + 光源 SSBO，全屏计算光照写入 _drawImage
+
+#extension GL_GOOGLE_include_directive : require
+#include "ibl_common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// 与 input_structures.glsl 中的 Light / LightsInfo 保持一致
+struct Light {
+    vec4 positionType;
+    vec4 directionRange;
+    vec4 colorIntensity;
+    vec4 spotParams;
+};
+
+layout(set = 0, binding = 0) uniform SceneData {
+    mat4 viewproj;
+    mat4 lightViewproj;
+    vec4 cameraPosition;
+    vec4 sunlightDirection;
+    vec4 sunlightColor;
+    vec4 renderParams;
+    vec4 materialParams;
+} sceneData;
+
+layout(set = 0, binding = 1) readonly buffer LightsBuffer {
+    Light lights[];
+} lightsBuffer;
+
+layout(set = 0, binding = 2) uniform LightsInfo {
+    uvec4 counts;
+    vec4 shadowParams;
+    mat4 spotMatrices[4];
+    mat4 pointMatrices[6];
+    vec4 pointShadowParams;
+} lightsInfo;
+
+layout(set = 0, binding = 3) uniform sampler2D gbufferAlbedo;
+layout(set = 0, binding = 4) uniform sampler2D gbufferNormal;
+layout(set = 0, binding = 5) uniform sampler2D gbufferPBR;
+layout(set = 0, binding = 6) uniform sampler2D gbufferEmissive;
+layout(set = 0, binding = 7) uniform sampler2D depthTex;
+layout(set = 0, binding = 8) uniform sampler2D shadowMap;
+layout(set = 0, binding = 9) uniform sampler2DArray spotShadowMap;
+layout(set = 0, binding = 10) uniform samplerCube pointShadowCube;
+layout(set = 0, binding = 11) uniform sampler2D environmentTex;
+layout(set = 0, binding = 12) uniform sampler2D irradianceTex;
+layout(set = 0, binding = 13) uniform sampler2D brdfLutTex;
+layout(set = 0, binding = 14) uniform sampler2D ssaoBlurTex;
+layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D outputImage;
+layout(set = 0, binding = 16) uniform sampler2D ssaoRawTex;
+
+#include "pbr_common.glsl"
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outputImage);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+
+    int debugView = int(sceneData.renderParams.w + 0.5);
+    float depth = texture(depthTex, uv).r;
+
+    // 世界坐标重建：inverse(viewProj)，NDC z 直接用深度值（zero-to-one + reversed-Z）
+    mat4 inverseViewProj = inverse(sceneData.viewproj);
+    vec4 world = inverseViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    world /= world.w;
+    vec3 worldPos = world.xyz;
+
+    // 背景（reversed-Z 远平面深度为 0）：输出环境贴图
+    if (depth <= 0.000001) {
+        vec3 background = vec3(0.0);
+        if (debugView == 0) {
+            vec3 dir = normalize(worldPos - sceneData.cameraPosition.xyz);
+            background = texture(environmentTex, directionToEquirectangularUv(dir)).rgb;
+        } else if (debugView == 11) {
+            background = vec3(1.0);
+        } else if (debugView == 12) {
+            background = vec3(texture(ssaoRawTex, uv).r);
+        } else if (debugView == 13) {
+            background = vec3(texture(ssaoBlurTex, uv).r);
+        }
+        imageStore(outputImage, pixel, vec4(background, 1.0));
+        return;
+    }
+
+    vec3 albedo = texture(gbufferAlbedo, uv).rgb;
+    vec3 normal = normalize(texture(gbufferNormal, uv).xyz);
+    vec4 pbr = texture(gbufferPBR, uv);
+    float metallic = pbr.r;
+    float roughness = pbr.g;
+    vec3 emissive = texture(gbufferEmissive, uv).rgb;
+    float ssao = texture(ssaoBlurTex, uv).r;
+
+    vec3 viewDirection = normalize(sceneData.cameraPosition.xyz - worldPos);
+    vec3 f0 = mix(vec3(0.04), albedo, metallic);
+    float normalView = max(dot(normal, viewDirection), 0.0);
+
+    // 循环所有活跃光源（太阳 + spot + point）
+    vec3 direct = vec3(0.0);
+    uint lightCount = lightsInfo.counts.x;
+    for (uint i = 0u; i < lightCount; ++i) {
+        direct += evaluateDirectLight(lightsBuffer.lights[i], normal, viewDirection, albedo,
+            metallic, roughness, worldPos);
+    }
+
+    // IBL split-sum，乘上模糊后的 SSAO
+    vec3 irradiance = texture(irradianceTex, directionToEquirectangularUv(normal)).rgb;
+    vec3 reflection = reflect(-viewDirection, normal);
+    vec3 environmentFresnel = fresnelSchlickRoughness(normalView, f0, roughness);
+    vec3 diffuseEnvironmentWeight = (vec3(1.0) - environmentFresnel) * (1.0 - metallic);
+    float maxReflectionLod = float(textureQueryLevels(environmentTex) - 1);
+    vec3 prefilteredEnvironment = textureLod(environmentTex,
+        directionToEquirectangularUv(reflection), roughness * maxReflectionLod).rgb;
+    vec2 integratedBrdf = texture(brdfLutTex, vec2(normalView, roughness)).rg;
+    vec3 specularIbl = prefilteredEnvironment
+        * (environmentFresnel * integratedBrdf.x + integratedBrdf.y);
+    vec3 diffuseIbl = diffuseEnvironmentWeight * irradiance * albedo * sceneData.renderParams.x;
+    vec3 specularIblContribution = specularIbl * sceneData.renderParams.x;
+    vec3 ibl = (diffuseIbl + specularIblContribution) * ssao;
+
+    // 调试用阴影可见性（仅在对应调试视图下才采样，避免白白增加每像素开销）
+    float sunVisibility = 1.0;
+    if (debugView == 7) {
+        sunVisibility = sunShadowVisibility(worldPos, normal, normalize(sceneData.sunlightDirection.xyz));
+    }
+    float spotVisibility = 1.0;
+    if (debugView == 14) {
+        for (uint i = 0u; i < lightsInfo.counts.y; ++i) {
+            spotVisibility *= spotShadowVisibility(int(i), worldPos);
+        }
+    }
+    float pointVisibility = 1.0;
+    if (debugView == 15 && lightsInfo.counts.z > 0u) {
+        pointVisibility = pointShadowVisibility(worldPos);
+    }
+
+    vec3 color = direct + ibl + emissive;
+    if (debugView == 1) color = albedo;
+    if (debugView == 2) color = normal * 0.5 + 0.5;
+    if (debugView == 3) color = vec3(metallic);
+    if (debugView == 4) color = vec3(roughness);
+    if (debugView == 5) color = direct;
+    if (debugView == 6) color = ibl;
+    if (debugView == 7) color = vec3(sunVisibility);
+    if (debugView == 8) color = emissive;
+    if (debugView == 9) color = diffuseIbl;
+    if (debugView == 10) color = specularIblContribution;
+    if (debugView == 11) color = vec3(clamp(length(worldPos - sceneData.cameraPosition.xyz) / 50.0, 0.0, 1.0));
+    if (debugView == 12) color = vec3(texture(ssaoRawTex, uv).r);
+    if (debugView == 13) color = vec3(ssao);
+    if (debugView == 14) color = vec3(spotVisibility);
+    if (debugView == 15) color = vec3(pointVisibility);
+
+    imageStore(outputImage, pixel, vec4(color, 1.0));
+}

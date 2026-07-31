@@ -1,0 +1,78 @@
+#version 450
+
+// SSAO：从深度重建视空间位置，切线空间半球采样 + 4x4 噪声旋转
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depthTex;
+layout(set = 0, binding = 1) uniform sampler2D normalTex;
+layout(set = 0, binding = 2) uniform sampler2D noiseTex;
+layout(set = 0, binding = 3) uniform SsaoData {
+    mat4 projection;
+    mat4 inverseProjection;
+    mat4 view;
+    vec4 params;     // x = radius, y = bias, z = strength, w = enabled
+    vec4 renderSize;
+    vec4 kernel[64];
+} ssaoData;
+layout(set = 0, binding = 4, r8) writeonly uniform image2D ssaoOutput;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(ssaoOutput);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+    float depth = texture(depthTex, uv).r;
+    // 关闭 SSAO 或背景像素（reversed-Z 远平面深度为 0）时不产生遮蔽
+    if (ssaoData.params.w < 0.5 || depth <= 0.000001) {
+        imageStore(ssaoOutput, pixel, vec4(1.0));
+        return;
+    }
+
+    float radius = ssaoData.params.x;
+    float bias = ssaoData.params.y;
+
+    // 视空间位置重建：NDC z 直接用深度值（zero-to-one + reversed-Z），不做手推 z 公式
+    vec4 viewPos4 = ssaoData.inverseProjection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec3 viewPos = viewPos4.xyz / viewPos4.w;
+    vec3 worldNormal = normalize(texture(normalTex, uv).xyz);
+    vec3 normal = normalize(mat3(ssaoData.view) * worldNormal);
+
+    // 4x4 噪声纹理平铺，提供每像素随机旋转
+    vec2 noiseUv = (vec2(pixel) + 0.5) / 4.0;
+    // TAA 开启时每帧平移噪声 tile（REPEAT 包裹），静态颗粒变为时变噪声，
+    // 交给 TAA 时间累积平滑掉；TAA 关闭时保持静态避免闪烁
+    if (ssaoData.renderSize.w > 0.5) {
+        int frame = int(ssaoData.renderSize.z + 0.5);
+        noiseUv += vec2(frame % 4, (frame / 2) % 4) * 0.25;
+    }
+    vec3 randomVec = normalize(texture(noiseTex, noiseUv).xyz);
+
+    vec3 tangent = normalize(randomVec - normal * dot(randomVec, normal));
+    vec3 bitangent = cross(normal, tangent);
+    mat3 tbn = mat3(tangent, bitangent, normal);
+
+    float occlusion = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        vec3 samplePos = viewPos + tbn * ssaoData.kernel[i].xyz * radius;
+
+        vec4 offset = ssaoData.projection * vec4(samplePos, 1.0);
+        offset.xyz /= offset.w;
+        vec2 sampleUv = offset.xy * 0.5 + 0.5;
+        if (any(lessThan(sampleUv, vec2(0.0))) || any(greaterThan(sampleUv, vec2(1.0)))) {
+            continue;
+        }
+        float sampleDepth = texture(depthTex, sampleUv).r;
+        vec4 sampleView4 = ssaoData.inverseProjection * vec4(sampleUv * 2.0 - 1.0, sampleDepth, 1.0);
+        float sampleViewZ = (sampleView4.xyz / sampleView4.w).z;
+
+        float rangeCheck = smoothstep(0.0, 1.0, radius / max(abs(viewPos.z - sampleViewZ), 0.0001));
+        occlusion += (sampleViewZ >= samplePos.z + bias ? 1.0 : 0.0) * rangeCheck;
+    }
+    float ao = 1.0 - occlusion / 64.0;
+    ao = clamp(pow(ao, max(ssaoData.params.z, 0.001)), 0.0, 1.0);
+    imageStore(ssaoOutput, pixel, vec4(ao));
+}

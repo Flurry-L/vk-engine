@@ -1,4 +1,4 @@
-﻿#include <vk_pipelines.h>
+#include <vk_pipelines.h>
 #include <fstream>
 #include <vk_initializers.h>
 
@@ -37,6 +37,7 @@ void PipelineBuilder::clear() {
     _pipelineLayout = {};
     _depthStencil = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
     _renderInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    _colorAttachmentFormats.clear();
     _colorAttachmentEnabled = true;
     _shaderStages.clear();
 }
@@ -59,8 +60,11 @@ VkPipeline PipelineBuilder::build_pipeline(VkDevice device) {
 
     colorBlending.logicOpEnable = VK_FALSE;
     colorBlending.logicOp = VK_LOGIC_OP_COPY;
-    colorBlending.attachmentCount = _colorAttachmentEnabled ? 1u : 0u;
-    colorBlending.pAttachments = _colorAttachmentEnabled ? &_colorBlendAttachment : nullptr;
+    // one blend state per color attachment (all attachments share the same blend configuration)
+    std::vector<VkPipelineColorBlendAttachmentState> blendAttachments(
+        _colorAttachmentEnabled ? _colorAttachmentFormats.size() : 0, _colorBlendAttachment);
+    colorBlending.attachmentCount = (uint32_t)blendAttachments.size();
+    colorBlending.pAttachments = blendAttachments.empty() ? nullptr : blendAttachments.data();
 
     // completely clear VertexInputStateCreateInfo, as we have no need for it
     VkPipelineVertexInputStateCreateInfo _vertexInputInfo = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
@@ -163,11 +167,16 @@ void PipelineBuilder::disable_blending()
 
 void PipelineBuilder::set_color_attachment_format(VkFormat format)
 {
+    set_color_attachment_formats({ format });
+}
+
+void PipelineBuilder::set_color_attachment_formats(const std::vector<VkFormat>& formats)
+{
     _colorAttachmentEnabled = true;
-    _colorAttachmentFormat = format;
-    // connect the format to the renderInfo  structure
-    _renderInfo.colorAttachmentCount = 1;
-    _renderInfo.pColorAttachmentFormats = &_colorAttachmentFormat;
+    _colorAttachmentFormats = formats;
+    // connect the formats to the renderInfo structure
+    _renderInfo.colorAttachmentCount = (uint32_t)_colorAttachmentFormats.size();
+    _renderInfo.pColorAttachmentFormats = _colorAttachmentFormats.data();
 }
 
 void PipelineBuilder::disable_color_attachment()

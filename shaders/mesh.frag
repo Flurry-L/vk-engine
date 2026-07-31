@@ -3,6 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "input_structures.glsl"
 #include "ibl_common.glsl"
+#include "pbr_common.glsl"
 
 layout(location = 0) in vec3 inNormal;
 layout(location = 1) in vec3 inColor;
@@ -31,55 +32,6 @@ vec3 normalFromMap() {
     return normalize(mat3(tangent, bitangent, geometryNormal) * tangentNormal);
 }
 
-float distributionGgx(vec3 normal, vec3 halfway, float roughness) {
-    float alpha = roughness * roughness;
-    float alphaSquared = alpha * alpha;
-    float normalHalfway = max(dot(normal, halfway), 0.0);
-    float denominator = normalHalfway * normalHalfway * (alphaSquared - 1.0) + 1.0;
-    return alphaSquared / max(IBL_PI * denominator * denominator, 0.000001);
-}
-
-float geometrySchlickGgx(float normalDirection, float roughness) {
-    float r = roughness + 1.0;
-    float k = r * r / 8.0;
-    return normalDirection / max(normalDirection * (1.0 - k) + k, 0.000001);
-}
-
-float geometrySmith(vec3 normal, vec3 viewDirection, vec3 lightDirection, float roughness) {
-    return geometrySchlickGgx(max(dot(normal, viewDirection), 0.0), roughness)
-        * geometrySchlickGgx(max(dot(normal, lightDirection), 0.0), roughness);
-}
-
-vec3 fresnelSchlick(float cosine, vec3 f0) {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
-}
-
-vec3 fresnelSchlickRoughness(float cosine, vec3 f0, float roughness) {
-    return f0 + (max(vec3(1.0 - roughness), f0) - f0)
-        * pow(clamp(1.0 - cosine, 0.0, 1.0), 5.0);
-}
-
-float shadowVisibility(vec3 normal, vec3 lightDirection) {
-    vec4 lightClip = sceneData.lightViewproj * vec4(inWorldPosition, 1.0);
-    vec3 projected = lightClip.xyz / lightClip.w;
-    vec2 uv = projected.xy * 0.5 + 0.5;
-    if (lightClip.w <= 0.0 || projected.z < 0.0 || projected.z > 1.0
-        || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
-        return 1.0;
-    }
-
-    vec2 texel = 1.0 / vec2(textureSize(shadowMap, 0));
-    float slopeBias = sceneData.renderParams.y * (1.0 + 2.0 * (1.0 - max(dot(normal, lightDirection), 0.0)));
-    float visibility = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            float blockerDepth = texture(shadowMap, uv + vec2(x, y) * texel).r;
-            visibility += projected.z + slopeBias >= blockerDepth ? 1.0 : 0.0;
-        }
-    }
-    return visibility / 9.0;
-}
-
 void main() {
     vec4 baseSample = texture(colorTex, inUV);
     float alpha = baseSample.a * materialData.colorFactors.a;
@@ -94,20 +46,16 @@ void main() {
 
     vec3 normal = normalFromMap();
     vec3 viewDirection = normalize(sceneData.cameraPosition.xyz - inWorldPosition);
-    vec3 lightDirection = normalize(sceneData.sunlightDirection.xyz);
-    vec3 halfway = normalize(viewDirection + lightDirection);
     vec3 f0 = mix(vec3(0.04), albedo, metallic);
-
-    float normalLight = max(dot(normal, lightDirection), 0.0);
     float normalView = max(dot(normal, viewDirection), 0.0);
-    vec3 fresnel = fresnelSchlick(max(dot(halfway, viewDirection), 0.0), f0);
-    float distribution = distributionGgx(normal, halfway, roughness);
-    float geometry = geometrySmith(normal, viewDirection, lightDirection, roughness);
-    vec3 specular = distribution * geometry * fresnel / max(4.0 * normalView * normalLight, 0.0001);
-    vec3 diffuseWeight = (vec3(1.0) - fresnel) * (1.0 - metallic);
-    float visibility = shadowVisibility(normal, lightDirection);
-    vec3 radiance = sceneData.sunlightColor.rgb * sceneData.sunlightColor.w;
-    vec3 direct = (diffuseWeight * albedo / IBL_PI + specular) * radiance * normalLight * visibility;
+
+    // 循环所有活跃光源（太阳 + spot + point），共享 deferred 的光照代码
+    vec3 direct = vec3(0.0);
+    uint lightCount = lightsInfo.counts.x;
+    for (uint i = 0u; i < lightCount; ++i) {
+        direct += evaluateDirectLight(lightsBuffer.lights[i], normal, viewDirection, albedo,
+            metallic, roughness, inWorldPosition);
+    }
 
     vec3 irradiance = texture(irradianceTex, directionToEquirectangularUv(normal)).rgb;
     vec3 reflection = reflect(-viewDirection, normal);
@@ -126,6 +74,11 @@ void main() {
     vec3 emissive = emissiveSample * materialData.emissiveFactors.rgb * sceneData.materialParams.x;
 
     int debugView = int(sceneData.renderParams.w + 0.5);
+    float visibility = 1.0;
+    if (debugView == 7) {
+        visibility = sunShadowVisibility(inWorldPosition, normal, normalize(sceneData.sunlightDirection.xyz));
+    }
+
     vec3 color = direct + ibl + emissive;
     if (debugView == 1) color = albedo;
     if (debugView == 2) color = normal * 0.5 + 0.5;

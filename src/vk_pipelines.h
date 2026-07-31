@@ -1,4 +1,4 @@
-﻿#pragma once 
+#pragma once 
 #include <vk_types.h>
 
 namespace vkutil {
@@ -15,7 +15,7 @@ public:
     VkPipelineLayout _pipelineLayout;
     VkPipelineDepthStencilStateCreateInfo _depthStencil;
     VkPipelineRenderingCreateInfo _renderInfo;
-    VkFormat _colorAttachmentFormat;
+    std::vector<VkFormat> _colorAttachmentFormats;
     bool _colorAttachmentEnabled{ true };
 
     PipelineBuilder() {
@@ -39,6 +39,7 @@ public:
     void disable_blending();
 
     void set_color_attachment_format(VkFormat format);
+    void set_color_attachment_formats(const std::vector<VkFormat>& formats);
     void disable_color_attachment();
 
     void set_depth_format(VkFormat format);

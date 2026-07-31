@@ -1,0 +1,41 @@
+#version 450
+
+// SSAO 模糊：深度感知的双边模糊，去颗粒的同时避免遮蔽晕染到物体边缘外
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D ssaoInput;
+layout(set = 0, binding = 1, r8) writeonly uniform image2D ssaoOutput;
+layout(set = 0, binding = 2) uniform sampler2D depthTex;
+layout(set = 0, binding = 3) uniform BlurData {
+    vec4 linearize; // x = proj[2][2], y = proj[3][2]（用于把深度还原成视空间距离）, z = 深度权重系数
+} blurData;
+
+// reversed-Z + zero-to-one：z_view = -B / (d + A)
+float viewZ(float depth) {
+    return -blurData.linearize.y / max(depth + blurData.linearize.x, 0.000001);
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(ssaoOutput);
+    if (any(greaterThanEqual(pixel, size))) {
+        return;
+    }
+
+    float centerZ = viewZ(texelFetch(depthTex, pixel, 0).r);
+
+    float result = 0.0;
+    float weightSum = 0.0;
+    for (int x = -2; x < 2; ++x) {
+        for (int y = -2; y < 2; ++y) {
+            ivec2 p = clamp(pixel + ivec2(x, y), ivec2(0), size - ivec2(1));
+            // 深度差越大权重越小，遮蔽值不会跨过物体边缘
+            float dz = abs(viewZ(texelFetch(depthTex, p, 0).r) - centerZ);
+            float w = 1.0 / (1.0 + blurData.linearize.z * dz);
+            result += texelFetch(ssaoInput, p, 0).r * w;
+            weightSum += w;
+        }
+    }
+    imageStore(ssaoOutput, pixel, vec4(result / max(weightSum, 0.0001)));
+}
