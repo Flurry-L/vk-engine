@@ -27,7 +27,6 @@ layout(set = 0, binding = 5) readonly buffer LightsBuffer {
 
 layout(set = 0, binding = 6) uniform LightsInfo {
     uvec4 counts;           // x = 灯光总数, y = spot 阴影数量, z = point 阴影开关, w = ssao 开关
-    vec4 shadowParams;      // 保留
     mat4 spotMatrices[4];
     mat4 pointMatrices[6];
     vec4 pointShadowParams; // xyz = 点光位置, w = 远平面距离

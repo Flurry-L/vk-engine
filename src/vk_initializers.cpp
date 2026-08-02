@@ -107,21 +107,6 @@ VkSubmitInfo2 vkinit::submit_info(VkCommandBufferSubmitInfo* cmd, VkSemaphoreSub
 }
 //< init_submit
 
-VkPresentInfoKHR vkinit::present_info()
-{
-    VkPresentInfoKHR info = {};
-    info.sType =  VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    info.pNext = 0;
-
-    info.swapchainCount = 0;
-    info.pSwapchains = nullptr;
-    info.pWaitSemaphores = nullptr;
-    info.waitSemaphoreCount = 0;
-    info.pImageIndices = nullptr;
-
-    return info;
-}
-
 //> color_info
 VkRenderingAttachmentInfo vkinit::attachment_info(
     VkImageView view, VkClearValue* clear ,VkImageLayout layout /*= VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL*/)
@@ -189,77 +174,6 @@ VkImageSubresourceRange vkinit::image_subresource_range(VkImageAspectFlags aspec
     return subImage;
 }
 //< subresource
-
-
-
-VkDescriptorSetLayoutBinding vkinit::descriptorset_layout_binding(VkDescriptorType type, VkShaderStageFlags stageFlags,
-    uint32_t binding)
-{
-    VkDescriptorSetLayoutBinding setbind = {};
-    setbind.binding = binding;
-    setbind.descriptorCount = 1;
-    setbind.descriptorType = type;
-    setbind.pImmutableSamplers = nullptr;
-    setbind.stageFlags = stageFlags;
-
-    return setbind;
-}
-
-VkDescriptorSetLayoutCreateInfo vkinit::descriptorset_layout_create_info(VkDescriptorSetLayoutBinding* bindings,
-    uint32_t bindingCount)
-{
-    VkDescriptorSetLayoutCreateInfo info = {};
-    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    info.pNext = nullptr;
-
-    info.pBindings = bindings;
-    info.bindingCount = bindingCount;
-    info.flags = 0;
-
-    return info;
-}
-
-VkWriteDescriptorSet vkinit::write_descriptor_image(VkDescriptorType type, VkDescriptorSet dstSet,
-    VkDescriptorImageInfo* imageInfo, uint32_t binding)
-{
-    VkWriteDescriptorSet write = {};
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.pNext = nullptr;
-
-    write.dstBinding = binding;
-    write.dstSet = dstSet;
-    write.descriptorCount = 1;
-    write.descriptorType = type;
-    write.pImageInfo = imageInfo;
-
-    return write;
-}
-
-VkWriteDescriptorSet vkinit::write_descriptor_buffer(VkDescriptorType type, VkDescriptorSet dstSet,
-    VkDescriptorBufferInfo* bufferInfo, uint32_t binding)
-{
-    VkWriteDescriptorSet write = {};
-    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    write.pNext = nullptr;
-
-    write.dstBinding = binding;
-    write.dstSet = dstSet;
-    write.descriptorCount = 1;
-    write.descriptorType = type;
-    write.pBufferInfo = bufferInfo;
-
-    return write;
-}
-
-VkDescriptorBufferInfo vkinit::buffer_info(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize range)
-{
-    VkDescriptorBufferInfo binfo {};
-    binfo.buffer = buffer;
-    binfo.offset = offset;
-    binfo.range = range;
-    return binfo;
-}
-
 //> image_set
 VkImageCreateInfo vkinit::image_create_info(VkFormat format, VkImageUsageFlags usageFlags, VkExtent3D extent)
 {

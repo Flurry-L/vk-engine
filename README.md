@@ -93,7 +93,7 @@ src/vk_descriptors.*  Descriptor Layout、Pool 和写入封装
 src/vk_pipelines.*    Graphics Pipeline Builder
 src/vk_images.*       Image Barrier 和 Blit
 shaders/              Graphics 与 Compute Shader
-assets/               Sponza、测试模型和 HDR 环境图
+assets/               Sponza 和 HDR 环境图
 ```
 
 ## 构建和运行
@@ -101,12 +101,10 @@ assets/               Sponza、测试模型和 HDR 环境图
 需要 CMake 3.20、C++20 编译器、Vulkan SDK 和 `glslangValidator`。macOS 可以使用 MoltenVK。
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-
-# 当前资源路径相对于 build/src 解析
-cd build/src
-../../bin/engine
+cmake -B build .
+cd build
+make
+./engine
 ```
 
 程序会在构建时自动把 GLSL 编译为 SPIR-V。默认窗口尺寸为 1700 × 900。
@@ -117,12 +115,10 @@ cd build/src
 | 按住鼠标右键并移动 | 旋转相机 |
 | ImGui 面板 | 调整灯光、阴影、SSAO 和后处理参数 |
 
-命令行还支持：
+可以通过命令行关闭 SSAO：
 
 ```bash
-../../bin/engine --frames 120
-../../bin/engine --frames 1 --capture ../../frame.ppm
-../../bin/engine --no-ssao
+./engine --no-ssao
 ```
 
 ## 当前限制

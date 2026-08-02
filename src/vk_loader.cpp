@@ -31,7 +31,7 @@ std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& 
 
     std::visit(
         fastgltf::visitor {
-            [](auto& arg) {},
+            [](auto&) {},
             [&](fastgltf::sources::URI& filePath) {
                 assert(filePath.fileByteOffset == 0); // We don't support offsets with stbi.
                 assert(filePath.uri.isLocalPath()); // We're only capable of loading
@@ -54,7 +54,7 @@ std::optional<AllocatedImage> load_image(VulkanEngine* engine, fastgltf::Asset& 
                 std::visit(fastgltf::visitor { // We only care about VectorWithMime here, because we
                                                // specify LoadExternalBuffers, meaning all buffers
                                                // are already loaded into a vector.
-                               [](auto& arg) {},
+                               [](auto&) {},
                                [&](fastgltf::sources::Vector& vector) {
                                    unsigned char* data = stbi_load_from_memory(vector.bytes.data() + bufferView.byteOffset,
                                        static_cast<int>(bufferView.byteLength),
@@ -206,10 +206,10 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
             images.push_back(*img);
         }
         else {
-            // we failed to load, so lets give the slot a default white texture to not
-            // completely break loading
-            images.push_back(engine->_errorCheckerboardImage);
-            std::cout << "gltf failed to load texture " << image.name << std::endl;
+            // Preserve glTF image indices; materials that reference this slot keep
+            // their neutral default texture.
+            images.push_back(AllocatedImage{});
+            std::cerr << "Failed to load glTF texture: " << image.name << std::endl;
         }
     }
 
@@ -263,7 +263,10 @@ std::optional<std::shared_ptr<LoadedGLTF>> loadGltf(VulkanEngine* engine, std::s
         auto assignTexture = [&](size_t textureIndex, AllocatedImage& targetImage, VkSampler& targetSampler) {
             const fastgltf::Texture& texture = gltf.textures[textureIndex];
             if (texture.imageIndex.has_value()) {
-                targetImage = images[*texture.imageIndex];
+                const AllocatedImage& image = images[*texture.imageIndex];
+                if (image.image != VK_NULL_HANDLE) {
+                    targetImage = image;
+                }
             }
             if (texture.samplerIndex.has_value()) {
                 targetSampler = file.samplers[*texture.samplerIndex];
@@ -443,11 +446,9 @@ void LoadedGLTF::clearAll()
     }
 
     for (const AllocatedImage& image : images) {
-        if (image.image == creator->_errorCheckerboardImage.image) {
-            //dont destroy the default images
-            continue;
+        if (image.image != VK_NULL_HANDLE) {
+            creator->destroy_image(image);
         }
-        creator->destroy_image(image);
     }
 
     for (auto& sampler : samplers) {

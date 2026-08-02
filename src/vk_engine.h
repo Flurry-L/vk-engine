@@ -59,7 +59,6 @@ struct ShadowSceneData {
 // 与 shaders/input_structures.glsl 中 LightsInfo (std140) 对应
 struct GPULightsInfo {
 	glm::uvec4 counts;           // x = 灯光总数, y = spot 阴影数量, z = point 阴影开关, w = ssao 开关
-	glm::vec4 shadowParams;      // 保留
 	glm::mat4 spotMatrices[4];
 	glm::mat4 pointMatrices[6];
 	glm::vec4 pointShadowParams; // xyz = 点光位置, w = 远平面距离
@@ -155,15 +154,10 @@ public:
 	Camera mainCamera;
 	bool _isInitialized{ false };
 	int _frameNumber {0};
-	// when >= 0, the main loop quits after this many frames (smoke-test mode, --frames N)
-	int maxFrames{ -1 };
-	int _framesRendered{ 0 };
 	bool stop_rendering{ false };
 	VkExtent2D _windowExtent{ 1700 , 900 };
 
 	struct SDL_Window* _window{ nullptr };
-
-	static VulkanEngine& Get();
 
 	//initializes everything in the engine
 	void init();
@@ -176,10 +170,6 @@ public:
 
 	//run main loop
 	void run();
-
-	// 把当前 _finalImage（tonemap 后的 LDR）写成 PPM，供无头调试对比
-	void capture_frame_ppm(const char* path);
-	std::string capturePath;
 
 	void immediate_submit(std::function<void(VkCommandBuffer cmd)>&& function);
 
@@ -247,7 +237,6 @@ public:
 	VkDescriptorSetLayout _gpuSceneDataDescriptorLayout;
 
 	AllocatedImage _whiteImage;
-	AllocatedImage _errorCheckerboardImage;
 	AllocatedImage _flatNormalImage;
 	AllocatedImage _environmentImage;
 	AllocatedImage _irradianceImage;

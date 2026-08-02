@@ -32,16 +32,10 @@
 
 #include "stb_image.h"
 
-VulkanEngine* loadedEngine = nullptr;
 constexpr bool bUseValidationLayers = false;
 
-VulkanEngine& VulkanEngine::Get() { return *loadedEngine; }
 void VulkanEngine::init()
 {
-    // only one engine initialization is allowed with the application.
-    assert(loadedEngine == nullptr);
-    loadedEngine = this;
-
     // We initialize SDL and create a window with it.
     SDL_Init(SDL_INIT_VIDEO);
 
@@ -73,14 +67,12 @@ void VulkanEngine::init()
     mainCamera.pitch = 0;
     mainCamera.yaw = -1.5707963f;
 
-    std::string scenePath = { "../../assets/sponza.glb" };
+    std::string scenePath = { VKRENDERER_PROJECT_ROOT "/assets/sponza.glb" };
     auto sceneFile = loadGltf(this, scenePath);
 
     assert(sceneFile.has_value());
 
     loadedScenes["sponza"] = *sceneFile;
-
-    _isInitialized = true;
 
     _isInitialized = true;
 }
@@ -215,12 +207,12 @@ void VulkanEngine::init_pipelines() {
 
 void VulkanEngine::init_gbuffer_pipeline() {
     VkShaderModule meshVertexShader;
-    if (!vkutil::load_shader_module("../../shaders/mesh.vert.spv", _device, &meshVertexShader)) {
+    if (!vkutil::load_shader_module(VKRENDERER_PROJECT_ROOT "/shaders/mesh.vert.spv", _device, &meshVertexShader)) {
         fmt::println("Unable to load the mesh vertex shader");
         abort();
     }
     VkShaderModule gbufferFragShader;
-    if (!vkutil::load_shader_module("../../shaders/gbuffer.frag.spv", _device, &gbufferFragShader)) {
+    if (!vkutil::load_shader_module(VKRENDERER_PROJECT_ROOT "/shaders/gbuffer.frag.spv", _device, &gbufferFragShader)) {
         fmt::println("Unable to load the gbuffer fragment shader");
         abort();
     }
@@ -247,7 +239,7 @@ void VulkanEngine::init_gbuffer_pipeline() {
     vkDestroyShaderModule(_device, meshVertexShader, nullptr);
     vkDestroyShaderModule(_device, gbufferFragShader, nullptr);
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyPipeline(_device, _gBufferPipeline, nullptr);
     });
 }
@@ -277,11 +269,11 @@ void VulkanEngine::init_deferred_pipelines() {
         vkDestroyShaderModule(_device, shaderModule, nullptr);
     };
 
-    createPipeline("../../shaders/ssao.comp.spv", _ssaoPipelineLayout, _ssaoPipeline);
-    createPipeline("../../shaders/ssao_blur.comp.spv", _ssaoBlurPipelineLayout, _ssaoBlurPipeline);
-    createPipeline("../../shaders/deferred.comp.spv", _deferredPipelineLayout, _deferredPipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/ssao.comp.spv", _ssaoPipelineLayout, _ssaoPipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/ssao_blur.comp.spv", _ssaoBlurPipelineLayout, _ssaoBlurPipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/deferred.comp.spv", _deferredPipelineLayout, _deferredPipeline);
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyPipeline(_device, _ssaoPipeline, nullptr);
         vkDestroyPipeline(_device, _ssaoBlurPipeline, nullptr);
         vkDestroyPipeline(_device, _deferredPipeline, nullptr);
@@ -308,13 +300,13 @@ void VulkanEngine::init_shadow_pipeline() {
     VK_CHECK(vkCreatePipelineLayout(_device, &layoutInfo, nullptr, &_shadowPipelineLayout));
 
     VkShaderModule shadowShader;
-    if (!vkutil::load_shader_module("../../shaders/shadow.vert.spv", _device, &shadowShader)) {
+    if (!vkutil::load_shader_module(VKRENDERER_PROJECT_ROOT "/shaders/shadow.vert.spv", _device, &shadowShader)) {
         fmt::println("Unable to load the shadow shader");
         abort();
     }
 
     VkShaderModule shadowFragmentShader;
-    if (!vkutil::load_shader_module("../../shaders/shadow.frag.spv", _device, &shadowFragmentShader)) {
+    if (!vkutil::load_shader_module(VKRENDERER_PROJECT_ROOT "/shaders/shadow.frag.spv", _device, &shadowFragmentShader)) {
         fmt::println("Unable to load the shadow fragment shader");
         abort();
     }
@@ -333,7 +325,7 @@ void VulkanEngine::init_shadow_pipeline() {
     vkDestroyShaderModule(_device, shadowShader, nullptr);
     vkDestroyShaderModule(_device, shadowFragmentShader, nullptr);
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyPipeline(_device, _shadowPipeline, nullptr);
         vkDestroyPipelineLayout(_device, _shadowPipelineLayout, nullptr);
     });
@@ -362,9 +354,9 @@ void VulkanEngine::init_post_process_pipelines() {
         vkDestroyShaderModule(_device, shaderModule, nullptr);
     };
 
-    createPipeline("../../shaders/tonemap.comp.spv", _toneMapPipelineLayout, _toneMapPipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/tonemap.comp.spv", _toneMapPipelineLayout, _toneMapPipeline);
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyPipeline(_device, _toneMapPipeline, nullptr);
         vkDestroyPipelineLayout(_device, _toneMapPipelineLayout, nullptr);
     });
@@ -397,11 +389,11 @@ void VulkanEngine::init_ibl_pipelines() {
         vkDestroyShaderModule(_device, shaderModule, nullptr);
     };
 
-    createPipeline("../../shaders/irradiance.comp.spv", _irradiancePipeline);
-    createPipeline("../../shaders/prefilter_env.comp.spv", _prefilterEnvironmentPipeline);
-    createPipeline("../../shaders/brdf_lut.comp.spv", _brdfLutPipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/irradiance.comp.spv", _irradiancePipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/prefilter_env.comp.spv", _prefilterEnvironmentPipeline);
+    createPipeline(VKRENDERER_PROJECT_ROOT "/shaders/brdf_lut.comp.spv", _brdfLutPipeline);
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyPipeline(_device, _irradiancePipeline, nullptr);
         vkDestroyPipeline(_device, _prefilterEnvironmentPipeline, nullptr);
         vkDestroyPipeline(_device, _brdfLutPipeline, nullptr);
@@ -435,9 +427,6 @@ void VulkanEngine::cleanup()
 
         SDL_DestroyWindow(_window);
     }
-
-    // clear engine pointer
-    loadedEngine = nullptr;
 }
 
 void VulkanEngine::draw()
@@ -790,57 +779,6 @@ VkImage VulkanEngine::draw_post_process(VkCommandBuffer cmd) {
     return _finalImage.image;
 }
 
-static float halfToFloat(uint16_t h) {
-    int exp = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x3FF;
-    float f;
-    if (exp == 0) {
-        f = std::ldexp(static_cast<float>(mant), -24);
-    } else if (exp == 31) {
-        f = mant ? NAN : INFINITY;
-    } else {
-        f = std::ldexp(static_cast<float>(mant | 0x400), exp - 25);
-    }
-    return (h & 0x8000) ? -f : f;
-}
-
-// 把 _finalImage（R16G16B16A16_SFLOAT，已是 LDR sRGB）读回并写成 PPM
-void VulkanEngine::capture_frame_ppm(const char* path) {
-    uint32_t w = _drawExtent.width;
-    uint32_t h = _drawExtent.height;
-    AllocatedBuffer staging = create_buffer(static_cast<VkDeviceSize>(w) * h * 8,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_TO_CPU);
-
-    immediate_submit([&](VkCommandBuffer cmd) {
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        copy.imageExtent = { w, h, 1 };
-        vkCmdCopyImageToBuffer(cmd, _finalImage.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            staging.buffer, 1, &copy);
-    });
-
-    void* mapped = nullptr;
-    vmaMapMemory(_allocator, staging.allocation, &mapped);
-    const uint16_t* pixels = static_cast<const uint16_t*>(mapped);
-
-    FILE* f = fopen(path, "wb");
-    if (f) {
-        fprintf(f, "P6\n%u %u\n255\n", w, h);
-        for (uint32_t i = 0; i < w * h; ++i) {
-            uint8_t rgb[3];
-            for (int c = 0; c < 3; ++c) {
-                float v = halfToFloat(pixels[i * 4 + c]);
-                rgb[c] = static_cast<uint8_t>(glm::clamp(v, 0.f, 1.f) * 255.f + 0.5f);
-            }
-            fwrite(rgb, 1, 3, f);
-        }
-        fclose(f);
-        fmt::println("captured frame to {} (frame={})", path, _frameNumber);
-    }
-    vmaUnmapMemory(_allocator, staging.allocation);
-    destroy_buffer(staging);
-}
-
 void VulkanEngine::run()
 {
     SDL_Event e;
@@ -930,13 +868,6 @@ void VulkanEngine::run()
 
 
         draw();
-
-        if (maxFrames >= 0 && ++_framesRendered >= maxFrames) {
-            if (!capturePath.empty()) {
-                capture_frame_ppm(capturePath.c_str());
-            }
-            bQuit = true;
-        }
     }
 }
 
@@ -1174,7 +1105,7 @@ void VulkanEngine::init_swapchain() {
         }
     }
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyImageView(_device, _drawImage.imageView, nullptr);
         vmaDestroyImage(_allocator, _drawImage.image, _drawImage.allocation);
 
@@ -1214,7 +1145,7 @@ void VulkanEngine::init_commands() {
     VkCommandBufferAllocateInfo cmdAllocInfo = vkinit::command_buffer_allocate_info(_immCommandPool, 1);
     VK_CHECK(vkAllocateCommandBuffers(_device, &cmdAllocInfo, &_immCommandBuffer));
 
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyCommandPool(_device, _immCommandPool, nullptr);
     });
 }
@@ -1229,7 +1160,7 @@ void VulkanEngine::init_sync_structures() {
     }
 
     VK_CHECK(vkCreateFence(_device, &fenceCreateInfo, nullptr, &_immFence));
-    _mainDeletionQueue.push_function([=]() {
+    _mainDeletionQueue.push_function([this]() {
         vkDestroyFence(_device, _immFence, nullptr);
     });
 }
@@ -1351,7 +1282,7 @@ void VulkanEngine::init_imgui() {
 	ImGui_ImplVulkan_CreateFontsTexture();
 
 	// add the destroy the imgui created structures
-	_mainDeletionQueue.push_function([=]() {
+	_mainDeletionQueue.push_function([this, imguiPool]() {
 		ImGui_ImplVulkan_Shutdown();
 		vkDestroyDescriptorPool(_device, imguiPool, nullptr);
 	});
@@ -1727,7 +1658,7 @@ void VulkanEngine::create_environment_maps() {
     int width = 0;
     int height = 0;
     int channels = 0;
-    float* hdrPixels = stbi_loadf("../../assets/studio_small_09_1k.hdr", &width, &height, &channels, 4);
+    float* hdrPixels = stbi_loadf(VKRENDERER_PROJECT_ROOT "/assets/studio_small_09_1k.hdr", &width, &height, &channels, 4);
     if (!hdrPixels) {
         fmt::println("Unable to load HDR environment: {}", stbi_failure_reason());
         abort();
@@ -1834,19 +1765,6 @@ void VulkanEngine::init_default_data() {
     _whiteImage = create_image((void*)&white, VkExtent3D{ 1, 1, 1 }, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_SAMPLED_BIT);
 
-    uint32_t black = glm::packUnorm4x8(glm::vec4(0, 0, 0, 0));
-
-    //checkerboard image
-    uint32_t magenta = glm::packUnorm4x8(glm::vec4(1, 0, 1, 1));
-    std::array<uint32_t, 16 * 16 > pixels; //for 16x16 checkerboard texture
-    for (int x = 0; x < 16; x++) {
-        for (int y = 0; y < 16; y++) {
-            pixels[y*16 + x] = ((x % 2) ^ (y % 2)) ? magenta : black;
-        }
-    }
-    _errorCheckerboardImage = create_image(pixels.data(), VkExtent3D{16, 16, 1}, VK_FORMAT_R8G8B8A8_UNORM,
-        VK_IMAGE_USAGE_SAMPLED_BIT);
-
     uint32_t flatNormal = glm::packUnorm4x8(glm::vec4(0.5f, 0.5f, 1.f, 1.f));
     _flatNormalImage = create_image(&flatNormal, VkExtent3D{ 1, 1, 1 }, VK_FORMAT_R8G8B8A8_UNORM,
         VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -1925,7 +1843,6 @@ void VulkanEngine::init_default_data() {
         vkDestroySampler(_device, _ssaoNoiseSampler, nullptr);
 
         destroy_image(_whiteImage);
-        destroy_image(_errorCheckerboardImage);
         destroy_image(_flatNormalImage);
         destroy_image(_environmentImage);
         destroy_image(_irradianceImage);
@@ -2093,12 +2010,12 @@ void VulkanEngine::destroy_image(const AllocatedImage& img) {
 
 void GLTFMetallic_Roughness::build_pipelines(VulkanEngine* engine) {
 	VkShaderModule meshFragShader;
-	if (!vkutil::load_shader_module("../../shaders/mesh.frag.spv", engine->_device, &meshFragShader)) {
+	if (!vkutil::load_shader_module(VKRENDERER_PROJECT_ROOT "/shaders/mesh.frag.spv", engine->_device, &meshFragShader)) {
 		fmt::println("Error when building the triangle fragment shader module");
 	}
 
 	VkShaderModule meshVertexShader;
-	if (!vkutil::load_shader_module("../../shaders/mesh.vert.spv", engine->_device, &meshVertexShader)) {
+	if (!vkutil::load_shader_module(VKRENDERER_PROJECT_ROOT "/shaders/mesh.vert.spv", engine->_device, &meshVertexShader)) {
 		fmt::println("Error when building the triangle vertex shader module");
 	}
 
